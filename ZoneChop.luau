@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.12"
+local REVISION = "ZoneChop 2.13"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -432,6 +432,13 @@ function STATE.inventory()
     end
     return tools
 end
+local function fruitAxe()
+    for _, tool in ipairs(STATE.inventory()) do
+        if tool:IsA("Tool") and CollectionService:HasTag(tool, "EggGameAxe") then return tool end
+    end
+    return nil
+end
+
 function STATE.petIds()
     local ids, count = {},0
     for _, tool in ipairs(STATE.inventory()) do
@@ -1391,6 +1398,8 @@ do
             STATE.trainMessage("Entering training area")
             return
         end
+        local axe = fruitAxe()
+        if axe and axe.Parent ~= character then humanoid:EquipTool(axe) end
         state.TrainOnPad = true
         state.TrainStart = state.TrainStart or force
         if not state.TrainLast then
@@ -2117,13 +2126,6 @@ local function approachForest(plot, stillNeeded)
         if not walkTo(center+outward*16,stillNeeded) then return false end
     end
     return true
-end
-
-local function fruitAxe()
-    for _, tool in ipairs(STATE.inventory()) do
-        if tool:IsA("Tool") and CollectionService:HasTag(tool, "EggGameAxe") then return tool end
-    end
-    return nil
 end
 
 local dropRetries = setmetatable({}, {__mode = "k"})
