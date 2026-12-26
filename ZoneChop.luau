@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.4"
+local REVISION = "ZoneChop 2.5"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -2799,7 +2799,7 @@ function STATE.trainOrChop(plot)
 end
 
 do
-    local freeMultipliers = {["x1.8"]=true, ["x2.4"]=true, ["x5"]=true}
+    local freeMultipliers = {["x1.6"]=true, ["x1.8"]=true, ["x1.9"]=true, ["x2"]=true, ["x2.1"]=true, ["x2.2"]=true, ["x2.4"]=true, ["x5"]=true}
     local clicked = setmetatable({}, {__mode="k"})
     local inputService = game:GetService("UserInputService")
     local input
