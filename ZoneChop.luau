@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.11"
+local REVISION = "ZoneChop 2.12"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -2788,15 +2788,15 @@ function STATE.trainOrChop(plot)
     local now = os.clock()
     local travel = state.TrainTravel
     if travel then
-        local arrived = (travel.destination == "Base" and atBase) or (travel.destination == "Farm" and not atBase)
+        local arrived = not atBase
         if not arrived and now < travel.deadline then return end
         state.TrainTravel = nil
         if arrived then state.TrainTravelAttempt = nil end
     end
 
-    local destination = target and "Farm" or "Base"
-    if state.TrainTravelAttempt ~= destination then state.TrainTravelAttempt = nil end
+    if not target then state.TrainTravelAttempt = nil end
     if target then
+        state.TrainIdleReset = nil
         state.TrainLastTargetAt = now
         STATE.resetTraining()
         if atBase and state.TrainTravelAttempt ~= "Farm" then
@@ -2819,17 +2819,16 @@ function STATE.trainOrChop(plot)
     if not atBase then
         state.TrainOnPad, state.TrainLast = false, nil
         if now - (state.TrainLastTargetAt or -math.huge) < 2 then return end
-        if state.TrainTravelAttempt ~= "Base" then
-            state.TrainTravelAttempt = "Base"
-            if STATE.travelButton("Base") then
-                state.TrainTravel = {destination="Base",deadline=now+3}
-                STATE.trainMessage("Teleporting to your base")
-                return
-            end
+        if not state.TrainIdleReset then
+            state.TrainIdleReset = true
+            STATE.trainMessage("No ready tree. Resetting to base.")
+            humanoid.Health = 0
+        else
+            STATE.trainMessage("Waiting to respawn at your base.")
         end
-        STATE.trainMessage("Base travel unavailable. Walking to your base.")
-        if not enterPlot(plot, function() return STATE.trainingIdle(plot) end) then return end
+        return
     end
+    state.TrainIdleReset = nil
     state.TrainTravelAttempt = nil
     STATE.trainStep(plot)
 end
