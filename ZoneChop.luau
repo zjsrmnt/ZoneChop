@@ -138,12 +138,23 @@ settings.SnipeFruits = table.clone(fruitNames)
 settings.ZoneChop = {}
 settings.ZoneGiantMin = {}
 settings.GlobalGiantMin = 1
+settings.AutoTrain = false
+settings.TrainGoal = 0
+settings.TrainSpot = {}
 local settingsPath = "ChopTreeMossEggSettings-" .. player.UserId .. ".json"
 if type(isfile) == "function" and isfile(settingsPath) then
     local ok, saved = pcall(function() return HttpService:JSONDecode(readfile(settingsPath)) end)
     if ok and type(saved) == "table" then
         for key, value in pairs(saved) do
             if type(value) == "boolean" and type(settings[key]) == "boolean" then settings[key] = value end
+            if key == "TrainGoal" and wholePoints(value) then settings.TrainGoal = value end
+            if key == "TrainSpot" and type(value) == "table" and #value == 3 then
+                local valid = true
+                for i = 1, 3 do
+                    if type(value[i]) ~= "number" or not (math.abs(value[i]) < 1e6) then valid = false end
+                end
+                if valid then settings.TrainSpot = value end
+            end
             if key == "SnipeCaps" and type(value) == "table" then
                 for _, category in ipairs({"Nebula","Divine","Stack","Giant"}) do
                     if wholePoints(value[category]) then settings.SnipeCaps[category] = value[category] end
@@ -470,6 +481,15 @@ local function status(message)
     end
 end
 
+function STATE.trainMessage(text)
+    if state.TrainStatus == text then return end
+    state.TrainStatus = text
+    if state.TrainConsole then state.TrainConsole:Set(text) end
+end
+function STATE.resetTraining()
+    state.TrainPoint, state.TrainStart, state.TrainLast, state.TrainScan = nil, nil, nil, nil
+end
+
 local uiOk, uiError = pcall(function()
     local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
     window = Rayfield:CreateWindow({name = "Moss Egg Auto", subtitle = "Chop a Tree and Grow an Egg", sidebarLayout = true})
@@ -489,6 +509,35 @@ local uiOk, uiError = pcall(function()
     toggles.Place = tab:CreateToggle({name = "Fill Pen With Moss Egg Batch", value = settings.Place, forgetState = true, callback = function(v) setSetting("Place", v) end})
     toggles.Hatch = tab:CreateToggle({name = "Hatch Moss Egg Batch Together", value = settings.Hatch, forgetState = true, callback = function(v) setSetting("Hatch", v) end})
     console = tab:CreateConsole({name = "Status", text = "Starting", height = 120, follow = true, maxLines = 35})
+    do
+        local train = window:CreateTab({name = "Auto Train"})
+        toggles.AutoTrain = train:CreateToggle({name = "Auto Train", description = "Walk to the training pad and stay there. Pauses chopping and egg runs. Requires Run All Automation.", value = settings.AutoTrain, forgetState = true, callback = function(v)
+            setSetting("AutoTrain", v)
+            STATE.resetTraining()
+            STATE.trainMessage(v and "Finding training area" or "Training off")
+        end})
+        train:CreateInput({name = "Target Force (0 = continuous)", numeric = true, min = 0, max = 1000000000000,
+            value = tostring(settings.TrainGoal), forgetState = true,
+            validate = function(text) return wholePoints(tonumber(text)), "Enter a whole number" end,
+            callback = function(text)
+                local n = tonumber(text)
+                if wholePoints(n) then setSetting("TrainGoal", n) end
+            end})
+        train:CreateButton({name = "Save my current training spot", callback = function()
+            local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+            if not root then STATE.trainMessage("Wait for your character to spawn");return end
+            local p = root.Position
+            setSetting("TrainSpot", {p.X,p.Y,p.Z})
+            STATE.resetTraining()
+            STATE.trainMessage("Saved your current position as the training spot")
+        end})
+        train:CreateButton({name = "Clear saved spot and detect automatically", callback = function()
+            setSetting("TrainSpot", {})
+            STATE.resetTraining()
+            STATE.trainMessage("Automatic pad detection selected")
+        end})
+        state.TrainConsole = train:CreateConsole({name = "Training status", text = #settings.TrainSpot == 3 and "Saved spot ready" or "If detection misses the pad, stand on it and save your spot.", height = 88})
+    end
     local fruitTab = window:CreateTab({name = "Fruit farm"})
     toggles.FruitFarm = fruitTab:CreateToggle({name = "Chop And Collect On Tree Reset", description = "Collects available drops at any Strength; chops when strong enough", value = settings.FruitFarm, forgetState = true, callback = function(v) setSetting("FruitFarm", v) end})
     toggles.FruitPriority = fruitTab:CreateToggle({name = "Collect Rare Mutations As They Spawn", description = "Works with regular fruit farming off; chosen zones only, then resumes the Bunny cycle", value = settings.FruitPriority, forgetState = true, callback = function(v) setSetting("FruitPriority", v) end})
@@ -952,6 +1001,63 @@ local function walkTo(destination, stillNeeded)
     return false
 end
 
+do
+    local padNames = {trainingarea=true,trainingzone=true,trainzone=true,trainarea=true,trainpad=true,trainingpad=true,strengthtraining=true,training=true,train=true}
+    local function findPad(root)
+        if #settings.TrainSpot == 3 then return Vector3.new(table.unpack(settings.TrainSpot)) end
+        if os.clock() < (state.TrainScan or 0) then return nil end
+        state.TrainScan = os.clock() + 6
+        local best, nearest
+        local lobby = workspace:FindFirstChild("Lobby") or workspace
+        for _, pad in ipairs(lobby:GetDescendants()) do
+            if not pad:IsA("BasePart") or not pad.Anchored then continue end
+            local name = pad.Name:lower():gsub("[^a-z]", "")
+            local parent = pad.Parent and pad.Parent.Name:lower():gsub("[^a-z]", "")
+            if not padNames[name] and not (padNames[parent] and (name == "pad" or name == "floor" or name == "zone" or name == "hitbox" or name == "ground")) then continue end
+            if math.min(pad.Size.X,pad.Size.Z) < 2 then continue end
+            local p = pad.Position + Vector3.new(0, pad.CanCollide and pad.Size.Y/2 + 3 or math.max(0,3-pad.Size.Y/2), 0)
+            local distance = (root.Position-p).Magnitude
+            if not nearest or distance < nearest then best,nearest=p,distance end
+        end
+        return best
+    end
+    function STATE.trainStep()
+        local force = tonumber(player:GetAttribute("Force") or "")
+        if not force then STATE.trainMessage("Waiting for Force");return end
+        if settings.TrainGoal > 0 and force >= settings.TrainGoal then
+            setSetting("AutoTrain", false)
+            if state.Controls and state.Controls.AutoTrain then state.Controls.AutoTrain:Set(false,true) end
+            STATE.resetTraining()
+            STATE.trainMessage("Target reached at " .. force .. " Force. Resuming farming.")
+            return
+        end
+        local _, humanoid, root = characterParts()
+        if not root or not humanoid or humanoid.Health <= 0 then STATE.trainMessage("Waiting for character");return end
+        state.TrainPoint = state.TrainPoint or findPad(root)
+        local point = state.TrainPoint
+        if not point then STATE.trainMessage("Stand in the training area and select Save my current training spot.");return end
+        local function needed()
+            return active() and settings.AutoTrain and state.TrainPoint == point and not state.HunterTeleporting
+                and (settings.TrainGoal == 0 or (tonumber(player:GetAttribute("Force") or "") or 0) < settings.TrainGoal)
+        end
+        if not needed() then return end
+        local delta = point-root.Position
+        if delta.Magnitude > 4 then
+            STATE.trainMessage("Walking to training area | Force " .. force)
+            state.TrainLast = nil
+            local dest = delta.Magnitude > 150 and root.Position + delta.Unit * 150 or point
+            if not walkSegment(dest,needed) and needed() then STATE.trainMessage("Path blocked. Retrying the training route.") end
+            return
+        end
+        if delta.Magnitude > 1 then humanoid:MoveTo(point) end
+        state.TrainStart = state.TrainStart or force
+        if state.TrainLast ~= force then state.TrainLast, state.TrainChange = force, os.clock() end
+        local label = "Force " .. force .. (settings.TrainGoal > 0 and " / " .. settings.TrainGoal or "") .. " | Gained " .. (force-state.TrainStart)
+        if os.clock() - state.TrainChange > 15 then label ..= " | No change. Check the pad or save a new spot." end
+        STATE.trainMessage(label)
+    end
+end
+
 local function penEggs()
     local ok, eggs = pcall(function()
         return HttpService:JSONDecode(player:GetAttribute("PenEggs") or "[]")
@@ -1396,7 +1502,7 @@ local function effectiveFruitZones()
 end
 
 local function fruitAllowed(index)
-    return active() and not settings.Puddles and Trees.Zones[index] ~= nil and (settings.MutationHunter or ((settings.FruitFarm or settings.FruitPriority) and table.find(settings.FruitZones, index) ~= nil))
+    return active() and not settings.AutoTrain and not settings.Puddles and Trees.Zones[index] ~= nil and (settings.MutationHunter or ((settings.FruitFarm or settings.FruitPriority) and table.find(settings.FruitZones, index) ~= nil))
 end
 
 local function fruitTargetAllowed(target, index)
@@ -1917,7 +2023,7 @@ do
     if ok and type(value) == "table" then puddles.Config = value end
 end
 function puddles.current()
-    if not active() or not settings.Puddles then return {Kind = "Off"} end
+    if not active() or settings.AutoTrain or not settings.Puddles then return {Kind = "Off"} end
     local shared = game.ReplicatedStorage
     local ends = shared:GetAttribute("SnowmanEnds") or (puddles.Config and puddles.Config.Ends)
     if shared:GetAttribute("SnowmanOpen") == false or (type(ends) == "number" and workspace:GetServerTimeNow() >= ends)
@@ -2111,7 +2217,7 @@ task.spawn(function()
 end)
 
 local function farmFruitPass(plot, dropsOnly)
-    while active() and (settings.FruitFarm or settings.FruitPriority or settings.MutationHunter) and TreeModule:GetAttribute("CurtainClosed") ~= true do
+    while active() and not settings.AutoTrain and (settings.FruitFarm or settings.FruitPriority or settings.MutationHunter) and TreeModule:GetAttribute("CurtainClosed") ~= true do
         if settings.MutationHunter and state.HunterGoalSecured then break end
         if securedFruitCount() >= Config.InventoryMax.Fruits then
             status("Fruit bag full; resuming Bunny cycle")
@@ -2210,7 +2316,7 @@ end)
 
 local function collect(plot, stopAt)
     local function canCollect()
-        return settings.Collect and active() and not eggBagFull()
+        return settings.Collect and not settings.AutoTrain and active() and not eggBagFull()
             and not urgentFruitAvailable()
             and (not stopAt or workspace:GetServerTimeNow() + 0.4 < stopAt)
     end
@@ -2379,7 +2485,7 @@ local function hatchReady(plot)
 end
 
 local function hunterHopSafe()
-    return active() and settings.MutationHunter and settings.HunterHop and not state.HunterGoalSecured
+    return active() and not settings.AutoTrain and settings.MutationHunter and settings.HunterHop and not state.HunterGoalSecured
         and not state.FruitPhase and not state.PuddlesPhase and not puddlesPriority() and not state.Selling and not placingBatch and not state.HatchOperationActive and not state.SnipeBuying
         and player:GetAttribute("CarriedFruit") == nil and player:GetAttribute("CarriedGift") == nil
         and securedFruitCount() < Config.InventoryMax.Fruits
@@ -2522,12 +2628,13 @@ task.spawn(function()
     while STATE.alive() do
         if active() then
             local ok, err = pcall(function()
+                if settings.AutoTrain and player:GetAttribute("CarriedFruit") == nil then STATE.trainStep();return end
                 local plot = Zones.plotOf(player)
                 if not plot or plot:GetAttribute("OwnerUserId") ~= player.UserId then
                     status("Waiting for your plot")
                     return
                 end
-                if settings.Puddles then puddles.step(plot);return end
+                if settings.Puddles and not settings.AutoTrain then puddles.step(plot);return end
                 if player:GetAttribute("CarriedFruit") ~= nil then
                     state.FruitPhase = true
                     bringFruitHome(plot, function() return true end)
@@ -2573,7 +2680,7 @@ task.spawn(function()
                         placingBatch = true
                         state.LastPlaceBatch = {Requested = math.min(freeSlots, mossCount()), Confirmed = 0, At = workspace:GetServerTimeNow()}
                         for _ = 1, state.LastPlaceBatch.Requested do
-                            if not active() or not settings.Place or #penEggs() >= Config.PenEggsMax then break end
+                            if not active() or settings.AutoTrain or not settings.Place or #penEggs() >= Config.PenEggsMax then break end
                             if not place(plot) then break end
                             state.LastPlaceBatch.Confirmed += 1
                         end
@@ -2592,7 +2699,7 @@ task.spawn(function()
                         end
                     end
                     if settings.Collect and not eggBagFull() and readyAt > workspace:GetServerTimeNow() + 0.4 then
-                        while active() and not settings.Puddles and settings.Collect and not state.HatchOperationActive and not eggBagFull()
+                        while active() and not settings.AutoTrain and not settings.Puddles and settings.Collect and not state.HatchOperationActive and not eggBagFull()
                             and not urgentFruitAvailable()
                             and workspace:GetServerTimeNow() + 0.4 < readyAt do
                             if not collect(plot, readyAt) then break end
@@ -2611,6 +2718,7 @@ task.spawn(function()
             state.FruitPhase = false
             state.PuddlesPhase = false
             if not ok then
+                if settings.AutoTrain then STATE.trainMessage("Training error: " .. tostring(err)) end
                 status("Error: " .. tostring(err))
                 warn("[MossEggAuto] " .. tostring(err))
             end
