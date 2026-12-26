@@ -686,8 +686,6 @@ local uiOk, uiError = pcall(function()
         toggles.AutoTrain = train:CreateToggle({name = "Auto Train", description = "Walk to your own training area whenever there is no ready target tree. Leave only to chop a ready target. Egg runs, pet sales and hunter hops pause. Market workers stay independent.", value = settings.AutoTrain, forgetState = true, callback = function(v)
             setSetting("AutoTrain", v)
             state.NextTrainCheck = nil
-            state.TrainIdleSince, state.TrainLastPosition, state.TrainFruitLock = nil,nil,nil
-            state.TrainIdleReset = nil
             STATE.resetTraining()
             STATE.trainMessage(v and "Checking for trees" or "Training off")
         end})
@@ -3056,11 +3054,6 @@ function STATE.trainOrChop(plot)
         return
     end
 
-    if state.FruitPhase or state.FruitRouteActive or state.PuddlesPhase or player:GetAttribute("CarriedFruit") then
-        state.TrainIdleSince = nil
-        return
-    end
-
     local target, entries = STATE.farmTarget()
     state.TrainBlocked = target ~= nil
     state.NextTrainCheck = os.clock() + 0.25
@@ -3077,8 +3070,7 @@ function STATE.trainOrChop(plot)
     if not target then state.TrainTravelAttempt = nil end
     if target then
         state.TrainIdleReset = nil
-        state.TrainIdleSince = nil
-        if target.Drop then state.TrainFruitLock = {entry=target,expires=now+10} end
+        state.TrainLastTargetAt = now
         STATE.resetTraining()
         if atBase and state.TrainTravelAttempt ~= "Farm" then
             state.TrainTravelAttempt = "Farm"
@@ -3097,27 +3089,9 @@ function STATE.trainOrChop(plot)
         return
     end
 
-    local previous = state.TrainLastPosition
-    local moved = previous and (root.Position-previous).Magnitude > 0.5
-    state.TrainLastPosition = root.Position
-    local direction = humanoid.MoveDirection
-    local velocity = root.AssemblyLinearVelocity
-    local moving = moved or (direction and direction.Magnitude > 0.05)
-        or (velocity and Vector3.new(velocity.X,0,velocity.Z).Magnitude > 1)
-    local lock = state.TrainFruitLock
-    local entry = lock and lock.entry
-    local targetStillPresent = entry and entry.Drop.Parent
-        and (entry.Kind == "Drop" or (tonumber(entry.Drop:GetAttribute("Health")) or 0)>0)
-        and fruitTargetAllowed(entry.Drop,entry.Index) and STATE.canChop(entry.Drop,entry.Index)
-    if (not atBase and moving) or (targetStillPresent and (now < lock.expires or targetAvailable(entry))) then
-        state.TrainIdleSince = nil
-        return
-    end
-    state.TrainFruitLock = nil
     if not atBase then
         state.TrainOnPad, state.TrainLast = false, nil
-        state.TrainIdleSince = state.TrainIdleSince or now
-        if now - state.TrainIdleSince < 5 then return end
+        if now - (state.TrainLastTargetAt or -math.huge) < 2 then return end
         if not state.TrainIdleReset then
             state.TrainIdleReset = true
             STATE.trainMessage("No ready tree. Resetting to base.")
@@ -3128,9 +3102,6 @@ function STATE.trainOrChop(plot)
         return
     end
     state.TrainIdleReset = nil
-    state.TrainIdleSince = nil
-    state.TrainLastPosition = nil
-    state.TrainFruitLock = nil
     state.TrainTravelAttempt = nil
     STATE.trainStep(plot)
 end
@@ -3140,21 +3111,10 @@ do
     local activated = setmetatable({}, {__mode="k"})
     local dispatchSignal = executorFunction({"firesignal"})
     local inspectListeners = executorFunction({"getconnections"})
-    local dispatchRetryAt = 0
-    local bubbleError
-    local nextBubbleWarning = 0
+    local dispatchBlocked = false
 
     local function bubbleStatus(message)
         STATE.report("TrainingBubbleStatus", state.TrainingBubbleConsole, message, true)
-    end
-
-    local function reportBubbleError(err)
-        local message = tostring(err)
-        bubbleStatus("Bubble error; retrying | " .. message)
-        if message ~= bubbleError or os.clock() >= nextBubbleWarning then
-            bubbleError, nextBubbleWarning = message, os.clock()+10
-            warn("[ZoneChop] Training bubble: " .. message)
-        end
     end
 
     local function multiplier(text)
@@ -3201,8 +3161,7 @@ do
 
     local function trainingAtPad()
         if not active() or not settings.AutoTrain or not state.TrainOnPad
-            or state.TrainBlocked or state.FruitPhase or state.FruitRouteActive or state.PuddlesPhase or state.HunterTeleporting
-            or player:GetAttribute("CarriedFruit") ~= nil then return false end
+            or state.TrainBlocked or state.FruitPhase or state.PuddlesPhase or state.HunterTeleporting then return false end
         local _, humanoid, root = characterParts()
         local plot = state.TrainPlot
         return root and humanoid and humanoid.Health > 0 and state.TrainRoot == root
@@ -3295,7 +3254,7 @@ do
     end
 
     function STATE.triggerTrainingBubble(playerGui)
-        if not trainingAtPad() or os.clock() < dispatchRetryAt then return false end
+        if not trainingAtPad() or dispatchBlocked then return false end
         if not dispatchSignal then
             bubbleStatus("Background activation is unavailable in this runner. No screen taps are sent.")
             return false
@@ -3322,9 +3281,9 @@ do
                 ok, err = pcall(dispatchSignal,event)
             end
             if not ok then
-                activated[button] = nil
-                dispatchRetryAt = os.clock()+2
-                reportBubbleError(err)
+                dispatchBlocked = true
+                bubbleStatus("Runner blocked background activation. No screen taps were sent.")
+                warn("[ZoneChop] Bubble signal: " .. tostring(err))
                 return false
             end
             bubbleStatus("Sent " .. label .. " to its button in the background.")
@@ -3392,14 +3351,11 @@ do
     -- Training bubble activation runs independently of the optional logging window.
     local function trainingBubbleLoop()
         while STATE.alive() do
-            local ok, err = pcall(function()
-                if trainingAtPad() then
-                    local gui = player:FindFirstChildOfClass("PlayerGui")
-                    if gui then STATE.triggerTrainingBubble(gui) end
-                end
-            end)
-            if not ok then reportBubbleError(err) end
-            task.wait(ok and 0.2 or 1)
+            if trainingAtPad() then
+                local gui = player:FindFirstChildOfClass("PlayerGui")
+                if gui then STATE.triggerTrainingBubble(gui) end
+            end
+            task.wait(0.2)
         end
     end
     task.spawn(trainingBubbleLoop)
