@@ -506,6 +506,7 @@ local uiOk, uiError = pcall(function()
             for part in saved:gmatch("[^,]+") do add(part) end
         end
         table.sort(options)
+        local sizeTab = window:CreateTab({name = "Giant size"})
         local sizeBoxes, copiedMin = {}, nil
         local controls, copied, source, summary = {}, nil, nil, nil
         local function note(text)
@@ -591,9 +592,9 @@ local uiOk, uiError = pcall(function()
                 end})
             controls[index] = dropdown
             local key = "zone" .. index
-            sizeBoxes[index] = tab:CreateInput({
-                name = string.format("Zone %02d  -  Minimum Giant size (%%)", index),
-                description = "Check Giant above to include giants. Check only Giant for giants alone.",
+            sizeBoxes[index] = sizeTab:CreateInput({
+                name = labelByZone[index] .. "  -  Minimum (%)",
+                description = "Enter 1000 for 1000% or larger. Enable Giant in Chop per zone.",
                 numeric = true, min = 1, value = tostring(settings.ZoneGiantMin[key] or 1), forgetState = true,
                 validate = function(text)
                     local n = tonumber(text)
@@ -626,8 +627,8 @@ local uiOk, uiError = pcall(function()
     hunterTab:CreateButton({name = "Scan This Server Again", callback = function() state.HunterScanStartedAt = os.clock();state.HunterScanPasses = 0;state.HunterZoneScans = {};state.HunterLocatedTarget = nil;state.HunterPickupAttempt = nil;state.HunterNextHopAt = 0 end})
     hunterConsole = hunterTab:CreateConsole({name = "Hunter Status", text = "Continuous hunter: FOUND / NONE OBSERVED / SCAN INCOMPLETE. Only Glitched, Divine, Nebula and Astral.", height = 160, follow = true, maxLines = 20})
     local puddlesTab = window:CreateTab({name = "Puddles event"})
-    toggles.Puddles = puddlesTab:CreateToggle({name = "Farm Snow And Claim Jolly Chestnut", description = "Chops snowy trees, completes Puddles' rebuild stages, then turns off after the Jolly Chestnut reward. The final stage needs 4000 snow", value = settings.Puddles, forgetState = true, callback = function(v) setSetting("Puddles", v) end})
-    puddlesConsole = puddlesTab:CreateConsole({name = "Snow And Reward Progress", text = "Puddles farming off. Follows your current stage: 250 / 500 / 1000 / 1750 / 2500 / 4000 snow. Glowing snowy trees give more snow. Finishes ready egg hatches before the next event action.", height = 150, follow = true, maxLines = 25})
+    toggles.Puddles = puddlesTab:CreateToggle({name = "Chop snowy trees only", description = "Pauses regular farming and fruit pickup until switched off. No rebuilds or reward claims. Zone mutation and size filters apply.", value = settings.Puddles, forgetState = true, callback = function(v) setSetting("Puddles", v) end})
+    puddlesConsole = puddlesTab:CreateConsole({name = "Snow collected", text = "Chop only mode is off", height = 100, follow = true, maxLines = 12})
     local snipeTab = window:CreateTab({name = "Market snipe"})
     toggles.SnipeEnabled = snipeTab:CreateToggle({name = "Auto Buy Matching Mutation Fruits", description = "Keeps buying matching fruits at or below your price cap while you have Points; no total spending budget", value = settings.SnipeEnabled, forgetState = true, callback = function(v) setSetting("SnipeEnabled", v) end})
     state.SnipePriceControl = snipeTab:CreateInput({name = "Maximum P Per Fruit Listing", numeric = true, min = 0, max = 1000000000000, value = tostring(settings.SnipeMaxPrice), forgetState = true,
@@ -1273,7 +1274,7 @@ local function effectiveFruitZones()
 end
 
 local function fruitAllowed(index)
-    return active() and Trees.Zones[index] ~= nil and (settings.MutationHunter or ((settings.FruitFarm or settings.FruitPriority) and table.find(settings.FruitZones, index) ~= nil))
+    return active() and not settings.Puddles and Trees.Zones[index] ~= nil and (settings.MutationHunter or ((settings.FruitFarm or settings.FruitPriority) and table.find(settings.FruitZones, index) ~= nil))
 end
 
 local function fruitTargetAllowed(target, index)
@@ -1690,6 +1691,7 @@ local function collectFruitDrop(plot, drop, index)
             if settings.MutationHunter then
                 state.HunterPickupAttempt = {RunId = runId, Fruit = drop:GetAttribute("Fruit"), Mutation = drop:GetAttribute("Mutation"), At = os.clock()}
             end
+            if settings.Puddles then return end
             fireproximityprompt(prompt)
             local untilAt = os.clock() + 2
             while stillNeeded() and player:GetAttribute("CarriedFruit") == nil and os.clock() < untilAt do task.wait(0.1) end
@@ -1750,35 +1752,17 @@ do
     local shared = game.ReplicatedStorage:FindFirstChild("Shared")
     local module = shared and shared:FindFirstChild("Snowman")
     local ok, value = pcall(function() return module and require(module) end)
-    if ok and type(value) == "table" and type(value.Parts) == "table" then
-        puddles.Config = value
-        for index, part in ipairs(value.Parts) do
-            if type(part.Reward) == "table" and part.Reward.Kind == "Chestnut" and part.Reward.Mutation == "Jolly" then puddles.Goal = index;break end
-        end
-    end
-    puddles.Remote = eggGame.Remotes:FindFirstChild("Snowman")
-end
-function puddles.plan(snapshot)
-    if not snapshot.Enabled then return {Kind = "Off"} end
-    if not puddles.Config or puddles.Goal == 0 or not puddles.Remote then return {Kind = "Unavailable"} end
-    if type(snapshot.Parts) ~= "number" or snapshot.Parts < 0 or snapshot.Parts % 1 ~= 0 or type(snapshot.Snow) ~= "number" or snapshot.Snow < 0 or snapshot.Snow >= math.huge or snapshot.Snow ~= snapshot.Snow then return {Kind = "Loading"} end
-    if snapshot.Parts >= puddles.Goal then return {Kind = "Complete"} end
-    if not snapshot.Open or snapshot.Tutorial or type(snapshot.Ends) ~= "number" or snapshot.Now >= snapshot.Ends then return {Kind = "Waiting"} end
-    local part = puddles.Config.Parts[snapshot.Parts + 1]
-    if not part or type(part.Snow) ~= "number" or part.Snow <= 0 then return {Kind = "Unavailable"} end
-    local result = {Kind = "Farm", Index = snapshot.Parts + 1, Cost = part.Snow, Name = part.Name, Snow = snapshot.Snow}
-    if not snapshot.Met then result.Kind = "Meet"
-    elseif snapshot.Snow >= part.Snow then result.Kind = "Rebuild" end
-    return result
+    if ok and type(value) == "table" then puddles.Config = value end
 end
 function puddles.current()
-    return puddles.plan({Enabled = active() and settings.Puddles, Parts = player:GetAttribute("SnowParts"), Snow = player:GetAttribute("Snow"), Met = player:GetAttribute("SnowMet") == true,
-        Open = game.ReplicatedStorage:GetAttribute("SnowmanOpen") == true, Ends = game.ReplicatedStorage:GetAttribute("SnowmanEnds") or (puddles.Config and puddles.Config.Ends), Now = workspace:GetServerTimeNow(), Tutorial = player:GetAttribute("TutorialStep") ~= nil})
+    if not active() or not settings.Puddles then return {Kind = "Off"} end
+    local shared = game.ReplicatedStorage
+    local ends = shared:GetAttribute("SnowmanEnds") or (puddles.Config and puddles.Config.Ends)
+    if not shared:GetAttribute("SnowmanOpen") or (type(ends) == "number" and workspace:GetServerTimeNow() >= ends)
+        or player:GetAttribute("TutorialStep") ~= nil then return {Kind = "Waiting"} end
+    return {Kind = "Farm", Snow = player:GetAttribute("Snow") or 0}
 end
-puddlesPriority = function()
-    local kind = puddles.current().Kind
-    return kind == "Meet" or kind == "Farm" or kind == "Rebuild"
-end
+puddlesPriority = function() return settings.Puddles == true end
 function puddles.message(text)
     state.PuddlesStatus = text
     if puddles.LastMessage ~= text then
@@ -1786,14 +1770,7 @@ function puddles.message(text)
         if puddlesConsole then pcall(function() puddlesConsole:Append(text) end) end
     end
 end
-function puddles.finish()
-    if (player:GetAttribute("SnowParts") or 0) < puddles.Goal or puddles.Goal == 0 then return false end
-    state.PuddlesCompleted = true
-    setSetting("Puddles", false)
-    if state.Controls and state.Controls.Puddles then pcall(function() state.Controls.Puddles:Set(false, true) end) end
-    puddles.message("COMPLETE: Jolly Chestnut reward stage claimed. Saved farming settings continue.")
-    return true
-end
+
 function puddles.treeAvailable(tree, index, id)
     if not tree or not STATE.canChop(tree, index) then return false end
     if not tree or not tree.Parent or not Trees.Zones[index] or not tree:FindFirstChild("TrunkBase") then return false end
@@ -1816,7 +1793,8 @@ function puddles.findTree()
         if index and folder then
             for _, tree in ipairs(folder:GetChildren()) do
                 if tree:IsA("Model") and puddles.treeAvailable(tree, index) then
-                    local reward = tree:GetAttribute("Snowy") == "Glow" and puddles.Config.Trees.GlowSnow or puddles.Config.Trees.Snow
+                    local rates = puddles.Config and puddles.Config.Trees or {}
+                    local reward = (tree:GetAttribute("Snowy") == "Glow" and rates.GlowSnow or rates.Snow) or 1
                     local distance = (tree.TrunkBase.Position - root.Position).Magnitude
                     local score = (distance / math.max(humanoid.WalkSpeed, 1) + Trees.HitCooldown) / math.max(reward, 1)
                     if not best or score < best.Score then best = {Tree = tree, Index = index, Id = tree:GetAttribute("TreeId"), Score = score, Reward = reward} end
@@ -1826,46 +1804,7 @@ function puddles.findTree()
     end
     return best
 end
-function puddles.visit(plan)
-    local needed = function()
-        local current = puddles.current()
-        return current.Kind == plan.Kind and current.Index == plan.Index and not state.HunterTeleporting
-    end
-    local plot = Zones.plotOf(player)
-    if not plot or not leavePlot(plot, needed) then return true end
-    local at = puddles.Config.At
-    local spot = at.Position + at.LookVector * 8 + Vector3.new(0, 3, 0)
-    puddles.message("Visiting Puddles: " .. (plan.Kind == "Meet" and "starting the event" or plan.Name))
-    status("Puddles: walking to snowman")
-    if not walkTo(spot, needed) or not needed() then return true end
-    local _, _, root = characterParts()
-    if not root or (root.Position - at.Position).Magnitude > puddles.Config.TalkDistance then return true end
-    if os.clock() < puddles.NextAction then return true end
-    local before = player:GetAttribute("SnowParts") or 0
-    puddles.NextAction = os.clock() + math.max(4, puddles.Config.RebuildSeconds + 1)
-    if not needed() then return true end
-    if plan.Kind == "Meet" then
-        puddles.Remote:FireServer("Met")
-    else
-        if (player:GetAttribute("Snow") or 0) < plan.Cost then return true end
-        state.PuddlesLastRebuild = {Index = plan.Index, SnowBefore = player:GetAttribute("Snow"), At = workspace:GetServerTimeNow()}
-        puddles.Remote:FireServer("Rebuild")
-    end
-    local deadline = os.clock() + 6
-    while active() and settings.Puddles and os.clock() < deadline do
-        if plan.Kind == "Meet" and player:GetAttribute("SnowMet") == true then puddles.message("Puddles event started");return true end
-        if plan.Kind == "Rebuild" and (player:GetAttribute("SnowParts") or 0) > before then
-            state.PuddlesLastRebuild.Confirmed = true
-            state.PuddlesLastRebuild.SnowAfter = player:GetAttribute("Snow")
-            puddles.message("Claimed stage " .. plan.Index .. "/" .. puddles.Goal .. ": " .. plan.Name)
-            puddles.finish()
-            return true
-        end
-        task.wait(0.1)
-    end
-    puddles.message("Puddles action not confirmed; checking server progress before retrying")
-    return true
-end
+
 function puddles.chop(plot, entry)
     local tree, index, id = entry.Tree, entry.Index, entry.Id
     local needed = function() return puddles.current().Kind == "Farm" and puddles.treeAvailable(tree, index, id) and not state.HunterTeleporting end
@@ -1896,12 +1835,11 @@ function puddles.chop(plot, entry)
 end
 function puddles.step(plot)
     local plan = puddles.current()
-    if plan.Kind == "Complete" then puddles.finish();return false end
-    if plan.Kind ~= "Meet" and plan.Kind ~= "Farm" and plan.Kind ~= "Rebuild" then return false end
+    if plan.Kind ~= "Farm" then return false end
     if state.HunterTeleporting then return true end
     state.PuddlesPhase = true
     local ok, consumed = pcall(function()
-        if plan.Kind == "Meet" or plan.Kind == "Rebuild" then return puddles.visit(plan) end
+
         if os.clock() < puddles.NextScan then return false end
         local target = puddles.findTree()
         if target then return puddles.chop(plot, target) end
@@ -1915,7 +1853,7 @@ function puddles.step(plot)
             end
         end
         puddles.NextScan = os.clock() + 1
-        puddles.message("Snow " .. plan.Snow .. "/" .. plan.Cost .. " | " .. plan.Name .. " | searching snowy trees / waiting for regrowth")
+        puddles.message("Snow " .. plan.Snow .. " | Waiting for matching snowy trees")
         return false
     end)
     state.PuddlesPhase = false
@@ -1928,12 +1866,9 @@ task.spawn(function()
         local plan = puddles.current()
         state.PuddlesProgress = plan
         if not state.PuddlesPhase then
-            if state.PuddlesCompleted or ((player:GetAttribute("SnowParts") or 0) >= puddles.Goal and puddles.Goal > 0) then puddles.message("COMPLETE: Jolly Chestnut reward stage claimed")
-            elseif plan.Kind == "Off" then puddles.message("Puddles farming off")
-            elseif plan.Kind == "Unavailable" then puddles.message("Puddles event is unavailable in this server version")
-            elseif plan.Kind == "Waiting" then puddles.message("Waiting for the Puddles event to open / finish tutorial")
-            elseif plan.Kind == "Loading" then puddles.message("Waiting for snow and event progress to load")
-            else puddles.message("Snow " .. plan.Snow .. "/" .. plan.Cost .. " | stage " .. plan.Index .. "/" .. puddles.Goal .. ": " .. plan.Name) end
+            if plan.Kind == "Off" then puddles.message("Chop only mode is off")
+            elseif plan.Kind == "Waiting" then puddles.message("Waiting for event or tutorial completion")
+            else puddles.message("Chop only | Snow " .. plan.Snow) end
         end
         task.wait(1)
     end
@@ -2356,6 +2291,7 @@ task.spawn(function()
                     status("Waiting for your plot")
                     return
                 end
+                if settings.Puddles then puddles.step(plot);return end
                 if player:GetAttribute("CarriedFruit") ~= nil then
                     state.FruitPhase = true
                     bringFruitHome(plot, function() return true end)
@@ -2363,7 +2299,7 @@ task.spawn(function()
                     return
                 end
                 if hatchReady(plot) then return end
-                if puddles.step(plot) then return end
+
                 if not puddlesPriority() and mutationHunterStep(plot) then return end
                 if not puddlesPriority() and fruitRunDue() then
                     state.FruitPhase = true
