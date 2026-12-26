@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.5"
+local REVISION = "ZoneChop 2.6"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -620,6 +620,11 @@ local uiOk, uiError = pcall(function()
             state.NextTrainCheck = nil
             STATE.resetTraining()
             STATE.trainMessage(v and "Checking for trees" or "Training off")
+        end})
+        train:CreateButton({name = "Log visible training bubbles", callback = function()
+            state.BubbleLogUntil = os.clock() + 15
+            state.BubbleLogSeen = {}
+            print("[ZoneChop] Collecting training bubble information for 15 seconds.")
         end})
         state.TrainingBubbleConsole = train:CreateConsole({name = "Free training bubbles", text = "Checks for a verified free bubble while training.", height = 70})
         state.TrainConsole = train:CreateConsole({name = "Training status", text = "Detects the Training sign and nearby stump automatically.", height = 88})
@@ -2799,7 +2804,7 @@ function STATE.trainOrChop(plot)
 end
 
 do
-    local freeMultipliers = {["x1.6"]=true, ["x1.8"]=true, ["x1.9"]=true, ["x2"]=true, ["x2.1"]=true, ["x2.2"]=true, ["x2.4"]=true, ["x5"]=true}
+    local freeMultipliers = {["x1.5"]=true, ["x2.3"]=true, ["x1.6"]=true, ["x1.8"]=true, ["x1.9"]=true, ["x2"]=true, ["x2.1"]=true, ["x2.2"]=true, ["x2.4"]=true, ["x5"]=true}
     local clicked = setmetatable({}, {__mode="k"})
     local inputService = game:GetService("UserInputService")
     local input
@@ -2822,7 +2827,7 @@ do
     end
 
     local function multiplier(text)
-        return text:lower():gsub("×","x"):gsub("%s","")
+        return text:lower():gsub("×","x"):gsub("[%s,]","")
     end
 
     local function attributesAreSafe(node)
@@ -2830,9 +2835,9 @@ do
             local name = compact(key)
             if name == "robuxcost" or name == "robuxprice" then
                 if value ~= 0 then return false end
-            elseif name == "isfree" or name == "free" then
+            elseif name == "isfree" or name == "free" or name == "freetrainingboost" then
                 if value ~= true then return false end
-            elseif name == "ispaid" or name == "requiresrobux" then
+            elseif name == "ispaid" or name == "requiresrobux" or name == "requirespurchase" then
                 if value ~= false then return false end
             elseif paidMarker(key) or name == "cost" or name == "currency" or name == "gamepassid" then
                 return false
@@ -2846,6 +2851,7 @@ do
     local function freeFlag(node)
         return node:GetAttribute("IsFree") == true or node:GetAttribute("Free") == true
             or node:GetAttribute("RobuxCost") == 0 or node:GetAttribute("RobuxPrice") == 0
+            or node:GetAttribute("FreeTrainingBoost") == true
     end
 
     function STATE.freeTrainingBubble(button, playerGui)
@@ -2856,23 +2862,33 @@ do
         local node, training, bubble, screen = button, false, false, nil
         while node and node ~= playerGui do
             local name = compact(node.Name)
-            if paidMarker(name) or not attributesAreSafe(node) then return nil end
+            if paidMarker(name) or not attributesAreSafe(node) then return nil, "purchase or price marker" end
             if node:IsA("GuiObject") and (not node.Visible or not node.Interactable) then return nil end
-            if node:IsA("ScreenGui") then
+            if node:IsA("ScreenGui") or node:IsA("BillboardGui") or node:IsA("SurfaceGui") then
                 if not node.Enabled then return nil end
                 screen = node
             end
-            training = training or name:find("training",1,true) ~= nil or node:GetAttribute("TrainingBubble") == true
-            bubble = bubble or name:find("bubble",1,true) ~= nil or node:GetAttribute("TrainingBubble") == true
+            local tagged = node:GetAttribute("TrainingBubble") == true or node:GetAttribute("FreeTrainingBoost") == true
+            training = training or name:find("training",1,true) ~= nil or tagged
+            bubble = bubble or name:find("bubble",1,true) ~= nil or name:find("boost",1,true) ~= nil or tagged
             node = node.Parent
         end
-        if node ~= playerGui or not (training and bubble and screen) then return nil end
+        if node ~= playerGui or not (training and bubble and screen) then return nil, "training bubble container unknown" end
         local label
+        local function visiblyInsideCard(object)
+            local parent = object
+            while parent and parent ~= card do
+                if parent:IsA("GuiObject") and not parent.Visible then return false end
+                parent = parent.Parent
+            end
+            return parent == card and card.Visible
+        end
+
         local function inspectText(object)
             if paidMarker(object.Name) or not attributesAreSafe(object) then return false end
             if object:IsA("TextLabel") or object:IsA("TextButton") then
                 local value = multiplier(object.Text)
-                if value == "free" and object.Visible and (object == button or object.Parent == card or object:IsDescendantOf(button)) then
+                if value == "free" and visiblyInsideCard(object) and (object == button or object.Parent == card or object:IsDescendantOf(button)) then
                     verifiedFree = true
                 elseif value ~= "" and value ~= "free" then
                     if not freeMultipliers[value] or (label and label ~= value) then return false end
@@ -2881,14 +2897,15 @@ do
             end
             return true
         end
-        if not inspectText(button) then return nil end
+        if not inspectText(button) then return nil, "paid or unfamiliar label" end
         for _, child in ipairs(card:GetDescendants()) do
             if child == button then continue end
-            if child:IsA("GuiButton") or not inspectText(child) then return nil end
+            if child:IsA("GuiButton") or not inspectText(child) then return nil, "another control or possible price on card" end
             -- A separate image may be an unlabeled currency icon. Leave ambiguous cards alone.
-            if child:IsA("ImageLabel") and child.Image ~= "" then return nil end
+            if child:IsA("ImageLabel") and child.Image ~= "" then return nil, "unverified image on card" end
         end
-        return verifiedFree and label or nil
+        if not verifiedFree then return nil, "no explicit free or zero Robux marker" end
+        return label
     end
 
     local function trainingAtPad()
@@ -2902,6 +2919,66 @@ do
             and state.TrainPad and state.TrainPad:IsDescendantOf(workspace)
     end
 
+    local function clickPoint(playerGui, button)
+        local size = button.AbsoluteSize
+        if size.X <= 1 or size.Y <= 1 then return nil end
+        local point = button.AbsolutePosition + size * 0.5
+        point = Vector2.new(math.floor(point.X), math.floor(point.Y))
+        local hits = playerGui:GetGuiObjectsAtPosition(point.X, point.Y)
+        local top = hits[1]
+        if not top or (top ~= button and not top:IsDescendantOf(button)) or not table.find(hits,button) then return nil end
+        local overlap = false
+        for _, hit in ipairs(hits) do
+            if hit ~= button and not hit:IsDescendantOf(button) and (hit:IsA("GuiButton") or hit.Active) then
+                overlap = true
+                break
+            end
+        end
+        if overlap then return nil end
+        return point
+    end
+
+    local function logBubbleUI(playerGui)
+        local visible = playerGui:GetDescendants()
+        local plot = Zones.plotOf(player)
+        if STATE.ownsBase(plot) then
+            for _, node in ipairs(plot:GetDescendants()) do
+                if (node:IsA("TextLabel") or node:IsA("TextButton")) and node.Visible then
+                    table.insert(visible, node)
+                end
+            end
+        end
+        for _, label in ipairs(visible) do
+            if not (label:IsA("TextLabel") or label:IsA("TextButton")) or not label.Visible then continue end
+            local value = multiplier(label.Text)
+            if not freeMultipliers[value] and value ~= "x50" and value ~= "x1000" and value ~= "x10000" then continue end
+            local button = label
+            while button and button ~= playerGui and not button:IsA("GuiButton") do button = button.Parent end
+            local result, reason
+            if button and button ~= playerGui then result, reason = STATE.freeTrainingBubble(button, playerGui) end
+            local details = result and "verified free" or reason or "no clickable button identified"
+            local key = value .. ":" .. label.Name .. ":" .. details
+            if state.BubbleLogSeen[key] then continue end
+            state.BubbleLogSeen[key] = true
+            local path, node = {}, label
+            for _=1,5 do
+                if not node or node == playerGui or node == plot then break end
+                local pricing = {}
+                for name, value in pairs(node:GetAttributes()) do
+                    local key = compact(name)
+                    if key:find("robux",1,true) or key:find("free",1,true) or key:find("price",1,true)
+                        or key:find("cost",1,true) or key:find("purchase",1,true) then
+                        table.insert(pricing,name .. "=" .. tostring(value):sub(1,24))
+                    end
+                end
+                table.sort(pricing)
+                table.insert(path,node.ClassName .. " " .. node.Name .. (#pricing > 0 and " [" .. table.concat(pricing,", ") .. "]" or ""))
+                node = node.Parent
+            end
+            print("[ZoneChop] " .. value .. " | " .. details .. " | " .. table.concat(path," < "))
+        end
+    end
+
     function STATE.tryTrainingBubble(playerGui)
         if failedInput or not trainingAtPad() then return false end
         if inputService.MouseBehavior ~= Enum.MouseBehavior.Default or inputService:GetFocusedTextBox() then return false end
@@ -2911,20 +2988,7 @@ do
             if not label then continue end
             verified = true
             if clicked[button] then continue end
-            local size = button.AbsoluteSize
-            if size.X <= 1 or size.Y <= 1 then continue end
-            local point = button.AbsolutePosition + size * 0.5
-            local hits = playerGui:GetGuiObjectsAtPosition(math.floor(point.X), math.floor(point.Y))
-            local top = hits[1]
-            if not top or (top ~= button and not top:IsDescendantOf(button)) or not table.find(hits,button) then continue end
-            local overlap = false
-            for _, hit in ipairs(hits) do
-                if hit ~= button and not hit:IsDescendantOf(button) and (hit:IsA("GuiButton") or hit.Active) then
-                    overlap = true
-                    break
-                end
-            end
-            if overlap then continue end
+            if not clickPoint(playerGui, button) then continue end
             if not input then
                 local ok, candidate = pcall(function()
                     local virtualInput = inputService:CreateVirtualInput()
@@ -2939,6 +3003,8 @@ do
                 input = candidate
             end
             if not trainingAtPad() or not STATE.freeTrainingBubble(button, playerGui) then return false end
+            local point = clickPoint(playerGui, button)
+            if not point then return false end
             clicked[button] = true
             local ok = pcall(function()
                 input:SendMouseButton(point, Enum.UserInputType.MouseButton1, true, 0)
@@ -2952,14 +3018,27 @@ do
             bubbleStatus("Clicked verified free " .. label .. " bubble")
             return true
         end
-        if not verified then bubbleStatus("No verifiable free bubble. Unpriced bubbles are skipped.") end
+        if not verified then bubbleStatus("No verified free bubble. Use the log button to inspect visible bubbles.") end
         return false
     end
 
     task.spawn(function()
         while STATE.alive() do
+            local gui = player:FindFirstChildOfClass("PlayerGui")
+            if state.BubbleLogUntil then
+                if os.clock() >= state.BubbleLogUntil then
+                    if not next(state.BubbleLogSeen) then print("[ZoneChop] No matching bubble labels found in PlayerGui or your plot.") end
+                    state.BubbleLogUntil, state.BubbleLogSeen = nil, nil
+                    print("[ZoneChop] Bubble log finished.")
+                elseif gui then
+                    local ok, err = pcall(logBubbleUI, gui)
+                    if not ok then
+                        state.BubbleLogUntil, state.BubbleLogSeen = nil, nil
+                        warn("[ZoneChop] Bubble log failed: " .. tostring(err))
+                    end
+                end
+            end
             if trainingAtPad() then
-                local gui = player:FindFirstChildOfClass("PlayerGui")
                 if gui then
                     local ok = pcall(STATE.tryTrainingBubble,gui)
                     if not ok then
