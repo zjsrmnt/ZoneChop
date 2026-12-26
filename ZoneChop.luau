@@ -274,6 +274,34 @@ end
 saveHunterHistory()
 genv.ChopTreeMossEggAuto = state
 
+function STATE.zoneStrength(index)
+    if not index or not Trees.Zones[index] then return false end
+    local force = tonumber(player:GetAttribute("Force") or "")
+    local required = tonumber(Trees.recommendedForce(index) or "")
+    if not required or required ~= required or required < 0 or required == math.huge then return false end
+    return force ~= nil and force >= required and force < math.huge, required
+end
+
+do
+    local allowed = {}
+    local function refresh()
+        local changed = false
+        for index in ipairs(Trees.Zones) do
+            local ok = STATE.zoneStrength(index)
+            if allowed[index] ~= nil and ok ~= allowed[index] then changed = true end
+            allowed[index] = ok
+        end
+        if changed then
+            state.FruitRunRequested = true
+            state.HunterLocatedTarget = nil
+            if state.Puddles then state.Puddles.NextScan = 0 end
+        end
+        if state.refreshAccess then state.refreshAccess() end
+    end
+    refresh()
+    local connection = player:GetAttributeChangedSignal("Force"):Connect(refresh)
+    STATE.onCleanup(function() connection:Disconnect() end)
+end
 local function active()
     return STATE.alive() and settings.Enabled
 end
@@ -456,13 +484,19 @@ local uiOk, uiError = pcall(function()
     end})
     fruitTab:CreateButton({name = "Run Chosen Zones Now", callback = function() state.FruitRunRequested = true end})
     fruitConsole = fruitTab:CreateConsole({name = "Fruit Watch Status", text = "Checking selected zones", height = 90, follow = true, maxLines = 8})
-    local access = {}
-    for index, zone in ipairs(Trees.Zones) do
-        local requirement = Trees.recommendedForce(index)
-        table.insert(access, string.format("%02d %s: %s | Collect available drops | Chop: %s (Strength %s)", index, zone.Name, zone.Fruit,
-            (player:GetAttribute("Force") or 0) >= requirement and "Available" or "Needs more Strength", Config.formatNumber(requirement)))
+    do
+        local function accessText()
+            local access = {"Current Force: " .. tostring(player:GetAttribute("Force") or "Loading")}
+            for index, zone in ipairs(Trees.Zones) do
+                local ok, required = STATE.zoneStrength(index)
+                table.insert(access, string.format("%02d %s | %s | Required: %s", index, zone.Name,
+                    ok and "Can chop" or "Skipped", required and Config.formatNumber(required) or "Unknown"))
+            end
+            return table.concat(access, "\n")
+        end
+        local panel = fruitTab:CreateConsole({name = "Chopping by strength", text = accessText(), height = 220})
+        state.refreshAccess = function() panel:Set(accessText()) end
     end
-    fruitTab:CreateConsole({name = "Fruit Availability", text = table.concat(access, "\n"), height = 220})
     do
         local tab = window:CreateTab({name = "Chop per zone"})
         local names, options = {}, {}
@@ -1578,10 +1612,9 @@ local function higherFruitPriority(a, b)
 end
 
 local function treeAvailable(tree, index)
-    return tree.Parent ~= nil and STATE.canChop(tree, index) and fruitTargetAllowed(tree, index) and tree:FindFirstChild("TrunkBase") ~= nil
+    return STATE.zoneStrength(index) and tree.Parent ~= nil and STATE.canChop(tree, index) and fruitTargetAllowed(tree, index) and tree:FindFirstChild("TrunkBase") ~= nil
         and (tree:GetAttribute("Health") or 0) > 0
         and TreeModule:GetAttribute("CurtainClosed") ~= true
-        and (player:GetAttribute("Force") or 0) >= Trees.recommendedForce(index)
         and os.clock() >= (treeRetries[tree] or 0)
 end
 
@@ -1609,6 +1642,7 @@ local function availableFruitTargets(includeTrees, rareOnly)
     local zones = lobby and lobby:FindFirstChild("TreeZones")
     if zones and fruitAxe() then
         for _, index in ipairs(effectiveFruitZones()) do
+            if not STATE.zoneStrength(index) then continue end
             local zone = zones:FindFirstChild("Zone" .. index)
             local trees = zone and zone:FindFirstChild("Trees")
             if trees then
@@ -1639,7 +1673,7 @@ inspectHunterZone = function(index)
             reason = owner ~= nil and owner ~= player.UserId and "reserved for another player" or "pickup currently unavailable"
         else
             ready = fruitAxe() ~= nil and treeAvailable(target, index)
-            reason = (player:GetAttribute("Force") or 0) < Trees.recommendedForce(index) and "needs more strength to chop" or "tree currently unavailable"
+            reason = not STATE.zoneStrength(index) and "needs more strength to chop" or "tree currently unavailable"
         end
         local entry = fruitPriority(target, root and root.Position)
         entry.Index, entry.Kind = index, kind
@@ -1654,7 +1688,7 @@ inspectHunterZone = function(index)
             if drop:IsA("Model") and zoneByFruit[drop:GetAttribute("Fruit")] == index then observe(drop, "Drop") end
         end
     end
-    local trees = zone:FindFirstChild("Trees")
+    local trees = STATE.zoneStrength(index) and zone:FindFirstChild("Trees")
     if trees then
         for _, tree in ipairs(trees:GetChildren()) do
             if tree:IsA("Model") and (tree:GetAttribute("Health") or 0) > 0 then observe(tree, "Tree") end
@@ -1755,7 +1789,7 @@ local function collectFruitDrop(plot, drop, index)
 end
 
 local function chopFruitTree(plot, tree, index)
-    local stillNeeded = function() return STATE.canChop(tree, index) and fruitTargetAllowed(tree, index) end
+    local stillNeeded = function() return STATE.zoneStrength(index) and STATE.canChop(tree, index) and fruitTargetAllowed(tree, index) end
     local chopNeeded = function() return treeAvailable(tree, index) and not urgentFruitAvailable(tree) end
     if not treeAvailable(tree, index) then return true end
     if not bringFruitHome(plot, stillNeeded) then return false end
@@ -1782,6 +1816,7 @@ local function chopFruitTree(plot, tree, index)
         local deadline = os.clock() + 45
         while chopNeeded() and os.clock() < deadline do
             if (root.Position - base.Position).Magnitude > Trees.Reach + 3 then break end
+            if not STATE.zoneStrength(index) then return true end
             eggGame.Remotes.TreeChop:FireServer(tree)
             task.wait(Trees.HitCooldown + 0.05)
         end
@@ -1863,7 +1898,7 @@ function puddles.treeAvailable(tree, index, id)
     local kind = puddles.snowKind(tree, base)
     if not kind then return false end
     if TreeModule:GetAttribute("CurtainClosed") == true then return false, "forest closed" end
-    if (player:GetAttribute("Force") or 0) < Trees.recommendedForce(index) then return false, "needs more strength" end
+    if not STATE.zoneStrength(index) then return false, "needs more strength" end
     if settings.PuddlesFilters and not STATE.canChop(tree, index) then return false, "zone filter" end
     if os.clock() < (puddles.Retries[tree] or 0) then return false, "retry pending" end
     return true, kind
@@ -1880,6 +1915,10 @@ function puddles.findTree()
     for _, zone in ipairs(zones:GetChildren()) do
         local index = tonumber(string.match(zone.Name, "^Zone(%d+)$"))
         local folder = zone:FindFirstChild("Trees")
+        if index and folder and not STATE.zoneStrength(index) then
+            reason = reason or ("Zone " .. index .. " skipped | Insufficient or unknown Force")
+            continue
+        end
         if index and folder then
             for _, tree in ipairs(folder:GetChildren()) do
                 if not tree:IsA("Model") then continue end
@@ -1939,6 +1978,7 @@ function puddles.chop(plot, entry)
         if nowHealth < health then health, lastHit = nowHealth, os.clock() end
         if os.clock() - lastHit > math.max(5, Trees.HitCooldown * 4) then return retry("No damage detected") end
         if axe.Parent ~= player.Character then humanoid:EquipTool(axe) end
+        if not STATE.zoneStrength(index) then return true end
         eggGame.Remotes.TreeChop:FireServer(tree)
         task.wait(Trees.HitCooldown + 0.05)
     end
@@ -1959,7 +1999,7 @@ function puddles.step(plot)
         for _ = 1, #Trees.Zones do
             local index = puddles.StreamIndex
             puddles.StreamIndex = index <= 1 and #Trees.Zones or index - 1
-            if (player:GetAttribute("Force") or 0) >= Trees.recommendedForce(index) then
+            if STATE.zoneStrength(index) then
                 local point = zoneStreamPoint(index)
                 if point then requestArea(point) end
                 break
