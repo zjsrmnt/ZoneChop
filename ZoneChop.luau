@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.22"
+local REVISION = "ZoneChop 2.23"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -2300,14 +2300,77 @@ end
 
 
 
-local function approachForest(plot, stillNeeded)
+local function fruitGuidePoints(center, outward, target)
+    local lobby = workspace:FindFirstChild("Lobby")
+    for _, name in ipairs({"FruitGuideTrail","FruitGuide","ChevronPath"}) do
+        local guide = (lobby and lobby:FindFirstChild(name)) or workspace:FindFirstChild(name)
+        if not guide then continue end
+        local points, seen = {}, {}
+        for _, marker in ipairs(guide:GetDescendants()) do
+            if not marker:IsA("Attachment") and not marker:IsA("BasePart") then continue end
+            local order = tonumber(marker:GetAttribute("PathOrder") or marker:GetAttribute("WaypointIndex") or marker.Name:match("(%d+)$"))
+            if not order then continue end
+            if seen[order] then points={};break end
+            seen[order] = true
+            local position = marker:IsA("Attachment") and marker.WorldPosition or marker.Position
+            if position then table.insert(points,{order=order,point=position}) end
+        end
+        if #points < 2 then continue end
+        table.sort(points,function(a,b) return a.order<b.order end)
+        local first, last = points[1].point, points[#points].point
+        if (first-center).Magnitude > 28 or (last-target).Magnitude > 18 then continue end
+        local valid, depth = true, -math.huge
+        for _, point in ipairs(points) do
+            local nextDepth = (point.point-center):Dot(outward)
+            if nextDepth < depth-2 then valid=false;break end
+            depth = nextDepth
+        end
+        if valid then return points end
+    end
+    return nil
+end
+
+local function walkFruitLine(point, needed)
+    if walkTo(point,needed) then return true end
+    if not active() or not needed() then return false end
+    local _, human, root = characterParts()
+    if not human or not root then return false end
+    local dx, dz = point.X-root.Position.X, point.Z-root.Position.Z
+    local direction = Vector3.new(dx,0,dz)
+    if direction.Magnitude < 0.5 then return false end
+    local side = Vector3.new(-direction.Unit.Z,0,direction.Unit.X)
+    for _, sign in ipairs({1,-1}) do
+        local nudge = root.Position + side * (5*sign)
+        if directRouteClear(root.Position,nudge,human,root) then
+            status("Fruit route blocked. Nudging clear and retrying.")
+            if walkTo(nudge,needed) then return walkTo(point,needed) end
+            return false
+        end
+    end
+    return false
+end
+
+local function approachForest(plot, stillNeeded, target)
     if not leavePlot(plot, stillNeeded) then return false end
     local _, _, root = characterParts()
     local center,outward = STATE.gate()
     if not root or not center then return false end
+    if target then
+        local guide = fruitGuidePoints(center,outward,target)
+        if guide then
+            status("Following ordered fruit guide markers.")
+            local rootDepth = (root.Position-center):Dot(outward)
+            for _, marker in ipairs(guide) do
+                if (marker.point-center):Dot(outward) < rootDepth-3 then continue end
+                if not walkFruitLine(marker.point,stillNeeded) then return false end
+            end
+            return true
+        end
+    end
     if (root.Position-center):Dot(outward) < 8 then
-        if not walkTo(center-outward*12,stillNeeded) then return false end
-        if not walkTo(center+outward*16,stillNeeded) then return false end
+        status("Crossing the border along the farm entrance.")
+        if not walkFruitLine(center-outward*12,stillNeeded) then return false end
+        if not walkFruitLine(center+outward*16,stillNeeded) then return false end
     end
     return true
 end
@@ -2506,7 +2569,7 @@ urgentFruitAvailable = function(current)
         or (best.Multiplier == existing.Multiplier and best.Price > existing.Price)
 end
 
-local function collectFruitDrop(plot, drop, index, fromChop, sourceId)
+local function retrieveFruitDrop(plot, drop, index, fromChop, sourceId)
     local uid = drop:GetAttribute("FruitUid")
     local fruit, mutation = drop:GetAttribute("Fruit"), drop:GetAttribute("Mutation")
     local function carrying() return player:GetAttribute("CarriedFruit") ~= nil end
@@ -2521,7 +2584,7 @@ local function collectFruitDrop(plot, drop, index, fromChop, sourceId)
     if carrying() then return deliver() end
     if not pending() or securedFruitCount() >= Config.InventoryMax.Fruits then return false end
     -- A freshly felled tree is already on the forest side of the entrance.
-    if not fromChop and not approachForest(plot, pending) then
+    if not fromChop and not approachForest(plot, pending, drop:GetPivot().Position) then
         dropRetries[drop] = {Uid = uid, At = os.clock() + 4}
         return false
     end
@@ -2546,7 +2609,7 @@ local function collectFruitDrop(plot, drop, index, fromChop, sourceId)
             end
             local _, _, root = characterParts()
             local target = root and Vector3.new(position.X, root.Position.Y, position.Z) or position
-            if walkTo(target, pickupNeeded) and pickupNeeded() and prompt.Parent and prompt.Enabled then
+            if walkFruitLine(target, pickupNeeded) and pickupNeeded() and prompt.Parent and prompt.Enabled then
                 if settings.MutationHunter then
                     state.HunterPickupAttempt = {RunId = runId, Fruit = fruit, Mutation = mutation, At = os.clock()}
                 end
@@ -2563,6 +2626,20 @@ local function collectFruitDrop(plot, drop, index, fromChop, sourceId)
     if carrying() then return deliver() end
     dropRetries[drop] = {Uid = uid, At = os.clock() + (fromChop and 0.35 or 4)}
     return false
+end
+
+local function collectFruitDrop(plot, drop, index, fromChop, sourceId)
+    state.FruitRouteActive = true
+    state.TrainIdleSince = nil
+    local ok, result = pcall(retrieveFruitDrop,plot,drop,index,fromChop,sourceId)
+    state.FruitRouteActive = false
+    state.TrainIdleSince = nil
+    if not ok then
+        warn("[ZoneChop] Fruit route: " .. tostring(result))
+        status("Fruit route interrupted. Rechecking the target.")
+        return false
+    end
+    return result
 end
 
 function STATE.collectAfterChop(plot, index, origin, id, before)
@@ -2663,7 +2740,7 @@ local function chopFruitTree(plot, tree, index)
         status("Waiting for an axe")
         return false
     end
-    if not approachForest(plot, chopNeeded) then
+    if not approachForest(plot, chopNeeded, tree:GetPivot().Position) then
         if not urgentFruitAvailable(tree) then treeRetries[tree] = os.clock() + 12 end
         return true
     end
@@ -2979,7 +3056,7 @@ function STATE.trainOrChop(plot)
         return
     end
 
-    if state.FruitPhase or state.PuddlesPhase or player:GetAttribute("CarriedFruit") then
+    if state.FruitPhase or state.FruitRouteActive or state.PuddlesPhase or player:GetAttribute("CarriedFruit") then
         state.TrainIdleSince = nil
         return
     end
@@ -3124,7 +3201,7 @@ do
 
     local function trainingAtPad()
         if not active() or not settings.AutoTrain or not state.TrainOnPad
-            or state.TrainBlocked or state.FruitPhase or state.PuddlesPhase or state.HunterTeleporting
+            or state.TrainBlocked or state.FruitPhase or state.FruitRouteActive or state.PuddlesPhase or state.HunterTeleporting
             or player:GetAttribute("CarriedFruit") ~= nil then return false end
         local _, humanoid, root = characterParts()
         local plot = state.TrainPlot
