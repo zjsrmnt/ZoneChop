@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.3"
+local REVISION = "ZoneChop 2.4"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -2830,6 +2830,10 @@ do
             local name = compact(key)
             if name == "robuxcost" or name == "robuxprice" then
                 if value ~= 0 then return false end
+            elseif name == "isfree" or name == "free" then
+                if value ~= true then return false end
+            elseif name == "ispaid" or name == "requiresrobux" then
+                if value ~= false then return false end
             elseif paidMarker(key) or name == "cost" or name == "currency" or name == "gamepassid" then
                 return false
             elseif type(value) == "string" and paidMarker(value) then
@@ -2839,10 +2843,16 @@ do
         return true
     end
 
+    local function freeFlag(node)
+        return node:GetAttribute("IsFree") == true or node:GetAttribute("Free") == true
+            or node:GetAttribute("RobuxCost") == 0 or node:GetAttribute("RobuxPrice") == 0
+    end
+
     function STATE.freeTrainingBubble(button, playerGui)
         if not button:IsA("GuiButton") or not button.Active or not button.Interactable or button.Modal then return nil end
-        -- A free-looking multiplier is insufficient. Require an explicit zero Robux cost on the button.
-        if button:GetAttribute("RobuxCost") ~= 0 or button:GetAttribute("IsFree") == false then return nil end
+        local card = button.Parent and button.Parent:IsA("GuiObject") and button.Parent or button
+        -- Only the control itself or its own single-button card can establish that it is free.
+        local verifiedFree = freeFlag(button) or freeFlag(card)
         local node, training, bubble, screen = button, false, false, nil
         while node and node ~= playerGui do
             local name = compact(node.Name)
@@ -2862,7 +2872,9 @@ do
             if paidMarker(object.Name) or not attributesAreSafe(object) then return false end
             if object:IsA("TextLabel") or object:IsA("TextButton") then
                 local value = multiplier(object.Text)
-                if value ~= "" and value ~= "free" then
+                if value == "free" and object.Visible and (object == button or object.Parent == card or object:IsDescendantOf(button)) then
+                    verifiedFree = true
+                elseif value ~= "" and value ~= "free" then
                     if not freeMultipliers[value] or (label and label ~= value) then return false end
                     label = value
                 end
@@ -2870,14 +2882,13 @@ do
             return true
         end
         if not inspectText(button) then return nil end
-        local card = button.Parent:IsA("GuiObject") and button.Parent or button
         for _, child in ipairs(card:GetDescendants()) do
             if child == button then continue end
             if child:IsA("GuiButton") or not inspectText(child) then return nil end
             -- A separate image may be an unlabeled currency icon. Leave ambiguous cards alone.
             if child:IsA("ImageLabel") and child.Image ~= "" then return nil end
         end
-        return label
+        return verifiedFree and label or nil
     end
 
     local function trainingAtPad()
@@ -2941,7 +2952,7 @@ do
             bubbleStatus("Clicked verified free " .. label .. " bubble")
             return true
         end
-        if not verified then bubbleStatus("Waiting for a verified free training bubble") end
+        if not verified then bubbleStatus("No verifiable free bubble. Unpriced bubbles are skipped.") end
         return false
     end
 
