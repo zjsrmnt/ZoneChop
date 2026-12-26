@@ -482,7 +482,7 @@ function STATE.trainMessage(text)
 end
 function STATE.resetTraining()
     state.TrainPoint, state.TrainStart, state.TrainLast, state.TrainScan = nil, nil, nil, nil
-    state.TrainPad, state.TrainRoot = nil, nil
+    state.TrainPad, state.TrainRoot, state.TrainConfirmed = nil, nil, false
 end
 
 local uiOk, uiError = pcall(function()
@@ -506,10 +506,10 @@ local uiOk, uiError = pcall(function()
     console = tab:CreateConsole({name = "Status", text = "Starting", height = 120, follow = true, maxLines = 35})
     do
         local train = window:CreateTab({name = "Auto Train"})
-        toggles.AutoTrain = train:CreateToggle({name = "Auto Train", description = "Chop eligible trees first. Train only inside your own base while waiting for trees. Requires Run All Automation.", value = settings.AutoTrain, forgetState = true, callback = function(v)
+        toggles.AutoTrain = train:CreateToggle({name = "Auto Train", description = "Chop first. When trees run out, reset once and train in your own base until another tree is available.", value = settings.AutoTrain, forgetState = true, callback = function(v)
             setSetting("AutoTrain", v)
             STATE.resetTraining()
-            STATE.trainMessage(v and "Finding training area" or "Training off")
+            STATE.trainMessage(v and "Checking for trees" or "Training off")
         end})
         train:CreateInput({name = "Target Force (0 = continuous)", numeric = true, min = 0, max = 1000000000000,
             value = tostring(settings.TrainGoal), forgetState = true,
@@ -1151,7 +1151,7 @@ do
         local character, humanoid, root = characterParts()
         if not root or not humanoid or humanoid.Health <= 0 then STATE.trainMessage("Waiting for character");return end
         local function inside()
-            return running() and STATE.ownsBase(plot) and root.Parent == character and Zones.plotAt(root.Position) == plot
+            return running() and STATE.ownsBase(plot) and player.Character == character and humanoid.Health > 0 and root.Parent == character and Zones.plotAt(root.Position) == plot
         end
         if not inside() then STATE.trainMessage("Waiting to enter your own base");return end
         if state.TrainPlot ~= plot or state.TrainRoot ~= root or (state.TrainPad and not state.TrainPad:IsDescendantOf(workspace)) then
@@ -1183,13 +1183,22 @@ do
             if not walkSegment(dest,needed) and needed() then retryPad() end
             return
         end
-        if delta.Magnitude > 1 then humanoid:MoveTo(point) end
+        if delta.Magnitude > 1.5 then
+            state.TrainLast = nil
+            humanoid:MoveTo(point)
+            STATE.trainMessage("Entering training area")
+            return
+        end
         state.TrainStart = state.TrainStart or force
-        if not state.TrainLast or force > state.TrainLast then state.TrainChange = os.clock() end
+        if not state.TrainLast then
+            state.TrainChange, state.TrainConfirmed = os.clock(), false
+        elseif force > state.TrainLast then
+            state.TrainChange, state.TrainConfirmed = os.clock(), true
+        end
         state.TrainLast = force
         local label = "Force " .. force .. (settings.TrainGoal > 0 and " / " .. settings.TrainGoal or "") .. " | Gained " .. (force-state.TrainStart)
         if os.clock() - state.TrainChange >= 25 then retryPad();return end
-        STATE.trainMessage(label)
+        STATE.trainMessage((state.TrainConfirmed and "Training | " or "At pad, checking Force | ") .. label)
     end
 end
 
@@ -2175,6 +2184,7 @@ local function chopFruitTree(plot, tree, index)
         end
         if swung and (not tree.Parent or (tree:GetAttribute("Health") or 0) <= 0 or (id ~= nil and tree:GetAttribute("TreeId") ~= id)) then
             state.TreesChopped += 1
+            state.TrainResetUsed = false
             return STATE.collectAfterChop(plot, index, origin, id, before)
         end
     end
@@ -2335,6 +2345,7 @@ function puddles.chop(plot, entry)
     end
     local health = tree:GetAttribute("Health")
     local lastHit = os.clock()
+    local swung = false
     local before = player:GetAttribute("Snow") or 0
     local deadline = os.clock() + 30
     while needed() and os.clock() < deadline do
@@ -2345,7 +2356,11 @@ function puddles.chop(plot, entry)
         if axe.Parent ~= player.Character then humanoid:EquipTool(axe) end
         if not STATE.zoneStrength(index) then return true end
         eggGame.Remotes.TreeChop:FireServer(tree)
+        swung = true
         task.wait(Trees.HitCooldown + 0.05)
+    end
+    if swung and (not tree.Parent or (tree:GetAttribute("Health") or 0) <= 0 or (id ~= nil and tree:GetAttribute("TreeId") ~= id)) then
+        state.TrainResetUsed = false
     end
     state.PuddlesLastChop = {Zone = index, TreeId = id, SnowBefore = before, SnowAfter = player:GetAttribute("Snow"), At = workspace:GetServerTimeNow()}
     if needed() then puddles.Retries[tree] = os.clock() + 10 end
@@ -2426,7 +2441,10 @@ function STATE.farmTarget()
         or TreeModule:GetAttribute("CurtainClosed") == true
         or securedFruitCount() >= Config.InventoryMax.Fruits
         or (state.FruitResetWait and workspace:GetServerTimeNow() < state.FruitResetWait) then return nil end
-    return availableFruitTargets(true, settings.MutationHunter)[1]
+    for _, entry in ipairs(availableFruitTargets(true, settings.MutationHunter)) do
+        if entry.Kind == "Tree" then return entry end
+    end
+    return nil
 end
 
 function STATE.trainingIdle(plot)
@@ -2439,8 +2457,27 @@ function STATE.trainingIdle(plot)
     return not state.TrainBlocked
 end
 
+function STATE.trainReady()
+    local character, humanoid, root = characterParts()
+    if not character or character == state.TrainOldCharacter or not character:IsDescendantOf(workspace)
+        or not humanoid or humanoid.Health <= 0 or not root or root.Parent ~= character
+        or root.Anchored or not tonumber(player:GetAttribute("Force") or "") then
+        state.TrainReadyRoot = nil
+        STATE.trainMessage("Waiting for a live character")
+        return false
+    end
+    if state.TrainReadyRoot ~= root then
+        state.TrainReadyRoot, state.TrainReadyAt = root, os.clock() + 1
+        STATE.trainMessage("Waiting for spawn to finish")
+        return false
+    end
+    if os.clock() < state.TrainReadyAt then return false end
+    state.TrainOldCharacter = nil
+    return true
+end
+
 function STATE.trainOrChop(plot)
-    if not STATE.ownsBase(plot) or state.HunterTeleporting then return end
+    if not STATE.ownsBase(plot) or state.HunterTeleporting or not STATE.trainReady() then return end
     if settings.MutationHunter and state.HunterGoalSecured and not settings.Puddles then
         return
     end
@@ -2461,8 +2498,25 @@ function STATE.trainOrChop(plot)
         return
     end
     state.NextTrainCheck = 0
-    local _, _, root = characterParts()
-    if not root then return end
+    if not STATE.trainingIdle(plot) or not STATE.trainReady() then return end
+    local character, humanoid, root = characterParts()
+    if settings.TrainGoal > 0 and tonumber(player:GetAttribute("Force")) >= settings.TrainGoal then
+        STATE.trainStep(plot)
+        return
+    end
+    if not state.TrainResetUsed then
+        if player:GetAttribute("CarriedGift") ~= nil then
+            STATE.trainMessage("Waiting for carried gift to be delivered")
+            return
+        end
+        -- Latch before requesting death. Only a completed chop rearms this reset.
+        state.TrainResetUsed, state.TrainOldCharacter = true, character
+        state.TrainReadyRoot = nil
+        STATE.resetTraining()
+        STATE.trainMessage("No eligible trees. Resetting once before training")
+        humanoid.Health = 0
+        return
+    end
     if Zones.plotAt(root.Position) ~= plot then
         state.TrainLast = nil
         STATE.trainMessage("No eligible trees. Returning to your base.")
