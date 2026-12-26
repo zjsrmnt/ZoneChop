@@ -124,6 +124,7 @@ if runner then runner.onCleanup(stopRun) end
 
 local settings = {Enabled = true, Collect = true, Place = true, Hatch = true, Sell = true, Market = true, AutoRejoin = true, FruitFarm = true, FruitPriority = true, FruitZones = {}, FruitMarket = true, MarketFruitNames = {}, MutationHunter = false, HunterHop = true, ProtectHunterFruit = true}
 settings.Puddles = false
+settings.PuddlesFilters = false
 local snipeMutationOptions = {"Divine", "Nebula", "Candy Cane"}
 local function wholePoints(value)
     return type(value) == "number" and value == value and value >= 0 and value <= 1000000000000 and value % 1 == 0
@@ -673,7 +674,8 @@ local uiOk, uiError = pcall(function()
     hunterTab:CreateButton({name = "Scan This Server Again", callback = function() state.HunterScanStartedAt = os.clock();state.HunterScanPasses = 0;state.HunterZoneScans = {};state.HunterLocatedTarget = nil;state.HunterPickupAttempt = nil;state.HunterNextHopAt = 0 end})
     hunterConsole = hunterTab:CreateConsole({name = "Hunter Status", text = "Continuous hunter: FOUND / NONE OBSERVED / SCAN INCOMPLETE. Only Glitched, Divine, Nebula and Astral.", height = 160, follow = true, maxLines = 20})
     local puddlesTab = window:CreateTab({name = "Puddles event"})
-    toggles.Puddles = puddlesTab:CreateToggle({name = "Chop snowy trees only", description = "Pauses regular farming and fruit pickup until switched off. No rebuilds or reward claims. Zone mutation and size filters apply.", value = settings.Puddles, forgetState = true, callback = function(v) setSetting("Puddles", v) end})
+    toggles.Puddles = puddlesTab:CreateToggle({name = "Chop snowy trees only", description = "Pauses regular farming and fruit pickup until switched off. No rebuilds or reward claims. Targets snow-covered trees in reachable zones.", value = settings.Puddles, forgetState = true, callback = function(v) setSetting("Puddles", v) end})
+    toggles.PuddlesFilters = puddlesTab:CreateToggle({name = "Apply zone mutation and Giant filters", description = "Off lets Puddles chop any snowy tree. Regular farming settings are unchanged.", value = settings.PuddlesFilters, forgetState = true, callback = function(v) setSetting("PuddlesFilters", v) end})
     puddlesConsole = puddlesTab:CreateConsole({name = "Snow collected", text = "Chop only mode is off", height = 100, follow = true, maxLines = 12})
     local snipeTab = window:CreateTab({name = "Market snipe"})
     toggles.SnipeEnabled = snipeTab:CreateToggle({name = "Auto Buy Matching Mutation Fruits", description = "Keeps buying matching fruits at or below your price cap while you have Points; no total spending budget", value = settings.SnipeEnabled, forgetState = true, callback = function(v) setSetting("SnipeEnabled", v) end})
@@ -1804,8 +1806,8 @@ function puddles.current()
     if not active() or not settings.Puddles then return {Kind = "Off"} end
     local shared = game.ReplicatedStorage
     local ends = shared:GetAttribute("SnowmanEnds") or (puddles.Config and puddles.Config.Ends)
-    if not shared:GetAttribute("SnowmanOpen") or (type(ends) == "number" and workspace:GetServerTimeNow() >= ends)
-        or player:GetAttribute("TutorialStep") ~= nil then return {Kind = "Waiting"} end
+    if shared:GetAttribute("SnowmanOpen") == false or (type(ends) == "number" and workspace:GetServerTimeNow() >= ends)
+        or (player:GetAttribute("TutorialStep") and player:GetAttribute("TutorialStep") ~= 0) then return {Kind = "Waiting"} end
     return {Kind = "Farm", Snow = player:GetAttribute("Snow") or 0}
 end
 puddlesPriority = function() return settings.Puddles == true end
@@ -1817,37 +1819,84 @@ function puddles.message(text)
     end
 end
 
-function puddles.treeAvailable(tree, index, id)
-    if not tree or not STATE.canChop(tree, index) then return false end
-    if not tree or not tree.Parent or not Trees.Zones[index] or not tree:FindFirstChild("TrunkBase") then return false end
-    if id and tree:GetAttribute("TreeId") ~= id then return false end
-    local snowy = tree:GetAttribute("Snowy")
-    return (snowy == "Snow" or snowy == "Glow") and (tree:GetAttribute("Health") or 0) > 0
-        and TreeModule:GetAttribute("CurtainClosed") ~= true
-        and (player:GetAttribute("Force") or 0) >= Trees.recommendedForce(index)
-        and os.clock() >= (puddles.Retries[tree] or 0)
+function puddles.snowKind(tree, base)
+    local flag = tree:GetAttribute("Snowy")
+    local tag = tostring(flag):lower()
+    if tag == "glow" or tag == "glowing" then return "Glow" end
+    if flag == true or tag == "snow" or tag == "snowy" or tag == "true" or tag == "1"
+        or tree:GetAttribute("HasSnow") == true or tree:GetAttribute("SnowCovered") == true then return "Snow" end
+    if flag == false or tag == "none" or tag == "false" or tag == "0" then return nil end
+    -- Look for visible snow on the tree itself, never on the ground or adjacent scenery.
+    local caps, leaves = {}, {}
+    for _, part in ipairs(tree:GetDescendants()) do
+        if part ~= base and part:IsA("BasePart") and part.Transparency < 0.65
+            and part.LocalTransparencyModifier < 0.65 and part.Position.Y > base.Position.Y then
+            local name = part.Name:lower()
+            if part.Material == Enum.Material.Snow or name:find("snow", 1, true)
+                or (part.Parent ~= tree and part.Parent.Name:lower():find("snow", 1, true)) then return "Snow" end
+            local c, size = part.Color, part.Size
+            local low, high = math.min(c.R,c.G,c.B), math.max(c.R,c.G,c.B)
+            if low >= 0.8 and high - low <= 0.15 and size.Y <= math.min(size.X,size.Z)
+                and not name:find("fruit", 1, true) then
+                table.insert(caps, part)
+            elseif c.G > c.R * 1.12 and c.G > c.B * 1.06 then
+                table.insert(leaves, part)
+            end
+        end
+    end
+    for _, cap in ipairs(caps) do
+        for _, leaf in ipairs(leaves) do
+            local d = cap.Position - leaf.Position
+            local gap = d.Y - (cap.Size.Y + leaf.Size.Y) * 0.5
+            if d.Y > 0 and gap >= -cap.Size.Y and gap <= 0.65
+                and math.abs(d.X) <= leaf.Size.X * 0.5 and math.abs(d.Z) <= leaf.Size.Z * 0.5
+                and cap.Size.X * cap.Size.Z >= leaf.Size.X * leaf.Size.Z * 0.3 then return "Cap" end
+        end
+    end
 end
+
+function puddles.treeAvailable(tree, index, id)
+    if not tree or not tree.Parent or not Trees.Zones[index] then return false end
+    local base = tree:FindFirstChild("TrunkBase")
+    if not base or not base:IsA("BasePart") or (id and tree:GetAttribute("TreeId") ~= id) then return false end
+    if (tree:GetAttribute("Health") or 0) <= 0 then return false end
+    local kind = puddles.snowKind(tree, base)
+    if not kind then return false end
+    if TreeModule:GetAttribute("CurtainClosed") == true then return false, "forest closed" end
+    if (player:GetAttribute("Force") or 0) < Trees.recommendedForce(index) then return false, "needs more strength" end
+    if settings.PuddlesFilters and not STATE.canChop(tree, index) then return false, "zone filter" end
+    if os.clock() < (puddles.Retries[tree] or 0) then return false, "retry pending" end
+    return true, kind
+end
+
 function puddles.findTree()
+    puddles.Scan = "Waiting for character or tree zones"
     local _, humanoid, root = characterParts()
     if not root or not humanoid then return nil end
     local zones = workspace:FindFirstChild("Lobby") and workspace.Lobby:FindFirstChild("TreeZones")
     if not zones then return nil end
-    local best
+    local best, reason
+    local scanned = 0
     for _, zone in ipairs(zones:GetChildren()) do
         local index = tonumber(string.match(zone.Name, "^Zone(%d+)$"))
         local folder = zone:FindFirstChild("Trees")
         if index and folder then
             for _, tree in ipairs(folder:GetChildren()) do
-                if tree:IsA("Model") and puddles.treeAvailable(tree, index) then
+                if not tree:IsA("Model") then continue end
+                scanned += 1
+                local ready, kind = puddles.treeAvailable(tree, index)
+                if kind and not ready then reason = "Zone " .. index .. " | " .. kind end
+                if ready then
                     local rates = puddles.Config and puddles.Config.Trees or {}
-                    local reward = (tree:GetAttribute("Snowy") == "Glow" and rates.GlowSnow or rates.Snow) or 1
+                    local reward = (kind == "Glow" and rates.GlowSnow or rates.Snow) or 1
                     local distance = (tree.TrunkBase.Position - root.Position).Magnitude
                     local score = (distance / math.max(humanoid.WalkSpeed, 1) + Trees.HitCooldown) / math.max(reward, 1)
-                    if not best or score < best.Score then best = {Tree = tree, Index = index, Id = tree:GetAttribute("TreeId"), Score = score, Reward = reward} end
+                    if not best or score < best.Score then best = {Tree = tree, Index = index, Id = tree:GetAttribute("TreeId"), Score = score, Reward = reward, Kind = kind} end
                 end
             end
         end
     end
+    puddles.Scan = reason or ("Scanned " .. scanned .. " trees | No live snow trees found")
     return best
 end
 
@@ -1857,7 +1906,14 @@ function puddles.chop(plot, entry)
     local _, humanoid, root = characterParts()
     local axe = fruitAxe()
     if not root or not humanoid or not axe then puddles.message("Waiting for a living character and axe");return false end
-    if not approachForest(plot, needed) then return true end
+    local function retry(reason)
+        puddles.Retries[tree] = os.clock() + 6
+        puddles.message("Zone " .. index .. " | " .. reason)
+        return true
+    end
+    local entrance = workspace.Lobby:FindFirstChild("ForestCurtain")
+    local route = entrance and approachForest or leavePlot
+    if not route(plot, needed) then return retry("Cannot reach forest") end
     local base = tree:FindFirstChild("TrunkBase")
     if not base then return true end
     local delta = Vector3.new(root.Position.X - base.Position.X, 0, root.Position.Z - base.Position.Z)
@@ -1867,11 +1923,22 @@ function puddles.chop(plot, entry)
     humanoid:EquipTool(axe)
     puddles.message("Chopping " .. (tree:GetAttribute("Snowy") == "Glow" and "glowing " or "") .. "snow tree in Zone " .. index)
     status("Puddles: farming snow in Zone " .. index)
-    if not walkTo(spot, needed) then return true end
+    if not walkTo(spot, needed) then return retry("Path blocked") end
+    if not needed() then return true end
+    if (root.Position - base.Position).Magnitude > Trees.Reach then
+        local closer = spot - delta.Unit * 3
+        if not walkTo(closer, needed) then return retry("Out of axe range") end
+    end
+    local health = tree:GetAttribute("Health")
+    local lastHit = os.clock()
     local before = player:GetAttribute("Snow") or 0
     local deadline = os.clock() + 30
     while needed() and os.clock() < deadline do
-        if (root.Position - base.Position).Magnitude > Trees.Reach + 3 then break end
+        if (root.Position - base.Position).Magnitude > Trees.Reach + 3 then return retry("Out of axe range") end
+        local nowHealth = tree:GetAttribute("Health")
+        if nowHealth < health then health, lastHit = nowHealth, os.clock() end
+        if os.clock() - lastHit > math.max(5, Trees.HitCooldown * 4) then return retry("No damage detected") end
+        if axe.Parent ~= player.Character then humanoid:EquipTool(axe) end
         eggGame.Remotes.TreeChop:FireServer(tree)
         task.wait(Trees.HitCooldown + 0.05)
     end
@@ -1899,7 +1966,7 @@ function puddles.step(plot)
             end
         end
         puddles.NextScan = os.clock() + 1
-        puddles.message("Snow " .. plan.Snow .. " | Waiting for matching snowy trees")
+        puddles.message("Snow " .. plan.Snow .. " | " .. puddles.Scan)
         return false
     end)
     state.PuddlesPhase = false
@@ -1914,7 +1981,7 @@ task.spawn(function()
         if not state.PuddlesPhase then
             if plan.Kind == "Off" then puddles.message("Chop only mode is off")
             elseif plan.Kind == "Waiting" then puddles.message("Waiting for event or tutorial completion")
-            else puddles.message("Chop only | Snow " .. plan.Snow) end
+            end
         end
         task.wait(1)
     end
@@ -2402,7 +2469,7 @@ task.spawn(function()
                         end
                     end
                     if settings.Collect and not eggBagFull() and readyAt > workspace:GetServerTimeNow() + 0.4 then
-                        while active() and settings.Collect and not state.HatchOperationActive and not eggBagFull()
+                        while active() and not settings.Puddles and settings.Collect and not state.HatchOperationActive and not eggBagFull()
                             and not urgentFruitAvailable()
                             and workspace:GetServerTimeNow() + 0.4 < readyAt do
                             if not collect(plot, readyAt) then break end
