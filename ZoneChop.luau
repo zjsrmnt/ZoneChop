@@ -1745,7 +1745,7 @@ urgentFruitAvailable = function(current)
         or (cachedRareTarget.Multiplier == priority.Multiplier and cachedRareTarget.Price > priority.Price)
 end
 
-local function collectFruitDrop(plot, drop, index)
+local function collectFruitDrop(plot, drop, index, fromChop)
     local stillNeeded = function() return fruitTargetAllowed(drop, index) end
     if not stillNeeded() or securedFruitCount() >= Config.InventoryMax.Fruits then return end
     if not bringFruitHome(plot, stillNeeded) then return end
@@ -1762,7 +1762,7 @@ local function collectFruitDrop(plot, drop, index)
         local retargeted = false
         local pickupNeeded = function()
             if not dropAvailable(drop, index) then return false end
-            if urgentFruitAvailable(drop) then
+            if not fromChop and urgentFruitAvailable(drop) then
                 retargeted = true
                 return false
             end
@@ -1786,6 +1786,39 @@ local function collectFruitDrop(plot, drop, index)
             dropRetries[drop] = {Uid = drop:GetAttribute("FruitUid"), At = os.clock() + 12}
         end
     end
+end
+
+function STATE.collectAfterChop(plot, index, origin, id, before)
+    local deadline = os.clock() + (Trees.FallSeconds or 0) + 5
+    status("Waiting for " .. Trees.Zones[index].Fruit .. " from Zone " .. index)
+    while fruitAllowed(index) and TreeModule:GetAttribute("CurtainClosed") ~= true and os.clock() < deadline do
+        if player:GetAttribute("CarriedFruit") ~= nil then
+            return bringFruitHome(plot, function() return fruitAllowed(index) end)
+        end
+        if securedFruitCount() >= Config.InventoryMax.Fruits then return false end
+        local folder = workspace:FindFirstChild("GroundFruits")
+        local best, nearest = nil, 40
+        if folder then
+            for _, drop in ipairs(folder:GetChildren()) do
+                if before[drop] == (drop:GetAttribute("FruitUid") or false) or not dropAvailable(drop, index) then continue end
+                local source = drop:GetAttribute("TreeId") or drop:GetAttribute("SourceTreeId")
+                if id ~= nil and source ~= nil then
+                    if tostring(source) == tostring(id) then best = drop; break end
+                    continue
+                end
+                local p = drop:GetPivot().Position
+                local distance = Vector3.new(p.X - origin.X, 0, p.Z - origin.Z).Magnitude
+                if distance < nearest then best, nearest = drop, distance end
+            end
+        end
+        if best then
+            state.FruitTarget = {Fruit = best:GetAttribute("Fruit"), Mutation = best:GetAttribute("Mutation"), Kind = "Drop"}
+            collectFruitDrop(plot, best, index, true)
+            return player:GetAttribute("CarriedFruit") == nil
+        end
+        task.wait(0.12)
+    end
+    return true
 end
 
 local function chopFruitTree(plot, tree, index)
@@ -1813,17 +1846,23 @@ local function chopFruitTree(plot, tree, index)
     local target = base.Position + delta.Unit * math.min(7, Trees.Reach - 3)
     target = Vector3.new(target.X, base.Position.Y - base.Size.Y / 2 + 3, target.Z)
     if walkTo(target, chopNeeded) then
+        local before, swung = {}, false
+        local origin, id = base.Position, tree:GetAttribute("TreeId")
+        local folder = workspace:FindFirstChild("GroundFruits")
+        if folder then
+            for _, drop in ipairs(folder:GetChildren()) do before[drop] = drop:GetAttribute("FruitUid") or false end
+        end
         local deadline = os.clock() + 45
-        while chopNeeded() and os.clock() < deadline do
+        while chopNeeded() and tree:GetAttribute("TreeId") == id and os.clock() < deadline do
             if (root.Position - base.Position).Magnitude > Trees.Reach + 3 then break end
             if not STATE.zoneStrength(index) then return true end
             eggGame.Remotes.TreeChop:FireServer(tree)
+            swung = true
             task.wait(Trees.HitCooldown + 0.05)
         end
-        if tree.Parent and (tree:GetAttribute("Health") or 0) <= 0 then
+        if swung and (not tree.Parent or (tree:GetAttribute("Health") or 0) <= 0 or (id ~= nil and tree:GetAttribute("TreeId") ~= id)) then
             state.TreesChopped += 1
-            task.wait(Trees.FallSeconds + 0.3)
-            return true
+            return STATE.collectAfterChop(plot, index, origin, id, before)
         end
     end
     if tree.Parent and not urgentFruitAvailable(tree) then treeRetries[tree] = os.clock() + 12 end
