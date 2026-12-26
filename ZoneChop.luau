@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.19"
+local REVISION = "ZoneChop 2.20"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -135,15 +135,14 @@ if runner then runner.onCleanup(stopRun) end
 local settings = {Enabled = true, Collect = true, Place = true, Hatch = true, Sell = false, Market = false, AutoRejoin = true, FruitFarm = true, FruitPriority = true, FruitZones = {}, FruitMarket = false, MarketFruitNames = {}, MutationHunter = false, HunterHop = true, ProtectHunterFruit = true}
 settings.Puddles = false
 settings.PuddlesFilters = false
-local snipeMutationOptions = {"Divine", "Nebula", "Candy Cane"}
 local function wholePoints(value)
     return type(value) == "number" and value == value and value >= 0 and value <= 1000000000000 and value % 1 == 0
 end
 settings.SnipeEnabled = false
-settings.SnipeGiant1000 = true
+settings.SnipeTargetGiant = true
+settings.SnipeTargetNebulaDivine = true
 settings.SnipeTotalLimit = 0
 settings.SnipeCaps = {}
-settings.SnipeMutations = table.clone(snipeMutationOptions)
 settings.SnipeFruits = table.clone(fruitNames)
 settings.ZoneChop = {}
 settings.ZoneGiantMin = {}
@@ -159,19 +158,34 @@ if settingsExist then
         error("Unreadable ZoneChop settings preserved. Restore or rename " .. settingsPath)
     end
     do
+        -- Translate old saved filters once. New saves contain only the two target switches.
+        if saved.SnipeTargetGiant == nil and type(saved.SnipeGiant1000) == "boolean" then
+            settings.SnipeTargetGiant = saved.SnipeGiant1000
+        end
+        local legacy = type(saved.SnipeMutations) == "table" and saved.SnipeMutations or nil
+        local hadNebula = not legacy or table.find(legacy,"Nebula") ~= nil
+        local hadDivine = not legacy or table.find(legacy,"Divine") ~= nil
+        if saved.SnipeTargetNebulaDivine == nil then
+            settings.SnipeTargetNebulaDivine = hadNebula or hadDivine
+        end
         for key, value in pairs(saved) do
             if type(value) == "boolean" and type(settings[key]) == "boolean" then settings[key] = value end
     
             if key == "SnipeCaps" and type(value) == "table" then
-                for _, category in ipairs({"Nebula","Divine","Giant"}) do
+                for _, category in ipairs({"NebulaDivine","Giant"}) do
                     if wholePoints(value[category]) then settings.SnipeCaps[category] = value[category] end
+                end
+                if saved.SnipeTargetNebulaDivine == nil and settings.SnipeCaps.NebulaDivine == nil then
+                    local nebula = hadNebula and wholePoints(value.Nebula) and value.Nebula or nil
+                    local divine = hadDivine and wholePoints(value.Divine) and value.Divine or nil
+                    settings.SnipeCaps.NebulaDivine = nebula and divine and math.min(nebula,divine) or nebula or divine
                 end
             end
             if key == "SnipeTotalLimit" and wholePoints(value) then settings[key] = value end
-            if (key == "SnipeMutations" or key == "SnipeFruits") and type(value) == "table" then
+            if key == "SnipeFruits" and type(value) == "table" then
                 settings[key] = {}
                 for _, name in ipairs(value) do
-                    if type(name) == "string" and (key == "SnipeFruits" and validFruitNames[name] or key == "SnipeMutations" and table.find(snipeMutationOptions, name))
+                    if type(name) == "string" and validFruitNames[name]
                         and not table.find(settings[key], name) then table.insert(settings[key], name) end
                 end
             end
@@ -402,19 +416,19 @@ local function snipeGiant(giant)
 end
 function STATE.snipeCap(mutation, giant)
     local caps = settings.SnipeCaps
-    local limit
-    if settings.SnipeGiant1000 and snipeGiant(giant) then limit = caps.Giant end
-    if type(mutation) == "string" then
-        for _, name in ipairs(Config.mutationParts(mutation)) do
-            if name == "Nebula" or name == "Divine" then
-                local cap = caps[name]
-                if cap ~= nil and table.find(settings.SnipeMutations, name) then
-                    limit = limit and math.min(limit, cap) or cap
-                end
-            end
+    local limit = settings.SnipeTargetGiant and snipeGiant(giant) and caps.Giant or nil
+    if settings.SnipeTargetNebulaDivine and caps.NebulaDivine ~= nil and type(mutation) == "string" then
+        local parts = Config.mutationParts(mutation)
+        if table.find(parts,"Nebula") and table.find(parts,"Divine") then
+            limit = limit and math.min(limit,caps.NebulaDivine) or caps.NebulaDivine
         end
     end
     return limit
+end
+
+local function snipeHasTargets()
+    return (settings.SnipeTargetNebulaDivine and settings.SnipeCaps.NebulaDivine ~= nil)
+        or (settings.SnipeTargetGiant and settings.SnipeCaps.Giant ~= nil)
 end
 local function snipeMatches(mutation, giant)
     return STATE.snipeCap(mutation, giant) ~= nil
@@ -959,22 +973,64 @@ local uiOk, uiError = pcall(function()
         setSetting("SnipeEnabled", v)
     end})
     do
-        local function priceInput(key, label, hint)
-            snipeTab:CreateInput({name = label .. " max (P)", description = hint,
-                placeholder = "No cap set", value = settings.SnipeCaps[key] and tostring(settings.SnipeCaps[key]) or "",
-                forgetState = true, validate = function(text)
-                    return text:match("^%s*$") ~= nil or wholePoints(tonumber(text)), "Use whole Points or clear the field"
-                end, callback = function(text)
-                    if initializing then return end
-                    local n = tonumber(text)
-                    if not wholePoints(n) and not text:match("^%s*$") then return end
-                    settings.SnipeCaps[key] = n
-                    saveSettings()
-                end})
+        local function targetRow(key, label)
+            local switch = "SnipeTarget" .. key
+            snipeTab:CreateCustom({name=label,value=false,height=42,forgetState=true,render=function(frame, control)
+                local name = Instance.new("TextLabel")
+                name.Size = UDim2.new(0.42,-6,1,0)
+                name.BackgroundTransparency = 1
+                name.TextXAlignment = Enum.TextXAlignment.Left
+                name.TextColor3 = Color3.fromRGB(237,242,245)
+                name.TextSize, name.Font = 13, Enum.Font.GothamMedium
+                name.Text = label
+                name.Parent = frame
+
+                local cap = Instance.new("TextBox")
+                cap.Position, cap.Size = UDim2.new(0.42,0,0,5), UDim2.new(0.34,-6,1,-10)
+                cap.BackgroundColor3 = Color3.fromRGB(37,53,58)
+                cap.TextColor3, cap.PlaceholderColor3 = Color3.fromRGB(239,248,246), Color3.fromRGB(191,205,209)
+                cap.TextSize, cap.Font = 13, Enum.Font.GothamMedium
+                cap.PlaceholderText = "Max P"
+                cap.ClearTextOnFocus = false
+                cap.Parent = frame
+                Instance.new("UICorner",cap).CornerRadius = UDim.new(0,6)
+
+                local enabled = Instance.new("TextButton")
+                enabled.Position, enabled.Size = UDim2.new(0.76,0,0,5), UDim2.new(0.24,0,1,-10)
+                enabled.TextSize, enabled.Font = 13, Enum.Font.GothamMedium
+                enabled.TextColor3 = Color3.fromRGB(239,248,246)
+                enabled.Parent = frame
+                Instance.new("UICorner",enabled).CornerRadius = UDim.new(0,6)
+
+                local function renderCap()
+                    local value = settings.SnipeCaps[key]
+                    cap.Text = value == nil and "" or tostring(value)
+                end
+                local function renderToggle()
+                    enabled.Text = settings[switch] and "On" or "Off"
+                    enabled.BackgroundColor3 = settings[switch] and Color3.fromRGB(37,110,75) or Color3.fromRGB(65,70,77)
+                end
+                renderCap()
+                renderToggle()
+                control:Connect(enabled.Activated,function()
+                    setSetting(switch,not settings[switch])
+                    renderToggle()
+                end)
+                control:Connect(cap.FocusLost,function()
+                    local text = cap.Text:match("^%s*(.-)%s*$")
+                    local value = tonumber(text)
+                    if text == "" or wholePoints(value) then
+                        settings.SnipeCaps[key] = value
+                        saveSettings()
+                    else
+                        snipeStatus(label .. " needs a whole Points cap or a blank field.","Setup Required")
+                    end
+                    renderCap()
+                end)
+            end})
         end
-        priceInput("Nebula", "Nebula")
-        priceInput("Divine", "Divine")
-        priceInput("Giant", "Giant 1000%+", "For a Giant with a selected mutation, the lower matching limit applies.")
+        targetRow("NebulaDivine","Nebula Divine")
+        targetRow("Giant","Giant 1000%+")
     end
     snipeTab:CreateInput({name = "Total spending cap (0 = off)", numeric = true, min = 0,
     value = tostring(settings.SnipeTotalLimit), forgetState = true,
@@ -984,9 +1040,6 @@ local uiOk, uiError = pcall(function()
         local limit = tonumber(text)
         if not initializing and wholePoints(limit) then setSetting("SnipeTotalLimit",limit) end
     end})
-state.SnipeMutationControl = snipeTab:CreateDropdown({name = "Mutations To Buy (Includes Stacks)", options = snipeMutationOptions, multiSelect = true, value = table.clone(settings.SnipeMutations), forgetState = true,
-        callback = function(names) local selected = {};for _, name in ipairs(names) do if table.find(snipeMutationOptions, name) then table.insert(selected, name) end end;setSetting("SnipeMutations", selected) end})
-    toggles.SnipeGiant1000 = snipeTab:CreateToggle({name = "Also Buy Giant 1000%+ Fruit", description = "Any 1000% Giant fruit qualifies, including Normal and extra mutations; uses the Giant price limit", value = settings.SnipeGiant1000, forgetState = true, callback = function(v) setSetting("SnipeGiant1000", v) end})
     state.SnipeFruitControl = snipeTab:CreateDropdown({name = "Fruit Types To Buy", description = "Scanning always rotates through every fruit. Only selected fruits can be bought.", options = fruitNames, multiSelect = true, value = table.clone(settings.SnipeFruits), forgetState = true,
         callback = function(names) local selected = {};for _, name in ipairs(names) do if validFruitNames[name] then table.insert(selected, name) end end;setSetting("SnipeFruits", selected) end})
     snipeTab:CreateButton({name = "Test Market Snipe (No Purchases)", callback = function()
@@ -1776,10 +1829,10 @@ task.spawn(function()
         if state.SnipePreviewRequested then
             state.SnipePreviewRequested = false
             previewRemaining = #fruitNames
-            if #fruitNames==0 or (#settings.SnipeMutations==0 and not settings.SnipeGiant1000) then
+            if #fruitNames==0 or not snipeHasTargets() then
                 previewRemaining=0
                 state.SnipeDryRun = false
-                snipeStatus("Choose fruit and at least one mutation or Giant.","Test Cancelled")
+                snipeStatus("Enable a target and set its Points cap.","Test Cancelled")
                 task.wait(2)
                 continue
             end
@@ -1793,7 +1846,7 @@ task.spawn(function()
                     snipeStatus(snipeLedgerError or "Uncertain purchase reserved; check history and resolve with buyer off");return
                 end
                 local selected = fruitNames
-                if #selected == 0 or (#settings.SnipeMutations == 0 and not settings.SnipeGiant1000) then previewRemaining=0; snipeStatus("Choose fruit types and mutations or Giant 1000%+","Setup Required");return end
+                if #selected == 0 or not snipeHasTargets() then previewRemaining=0; snipeStatus("Enable a target and set its Points cap.","Setup Required");return end
                 index = index % #selected + 1
                 local scanLabel = selected[index]
                 state.SnipeCurrentFruit = scanLabel
