@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.17"
+local REVISION = "ZoneChop 2.18"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -1743,34 +1743,9 @@ local function snipeBuy(fruit, group, offer)
     state.SnipeBuying = false
 end
 
--- Accept a bulk snapshot only when the server confirms it is complete and
--- the unfiltered request has demonstrated that it can return multiple fruits.
-local function bulkFruitSnapshot(answer, previouslyVerified)
-    if type(answer) ~= "table" or not answer.ok then return false, marketReason(answer) end
-    if type(answer.groups) ~= "table" then return false,"groups payload missing" end
-    if answer.more ~= false then
-        return false, answer.more == true and "market returned a partial list" or "market did not confirm a complete list"
-    end
-    local fruitCount, seen = 0, {}
-    for _, group in pairs(answer.groups) do
-        if type(group) ~= "table" or not validFruitNames[group.Name] or group.Tier ~= group.Name
-            or type(group.Key) ~= "string" or not wholePoints(group.Lowest)
-            or type(group.Count) ~= "number" or type(group.Mine) ~= "number" then
-            return false,"market returned an invalid fruit group"
-        end
-        if not seen[group.Name] then
-            fruitCount += 1
-            seen[group.Name] = true
-        end
-    end
-    if fruitCount < 2 and not previouslyVerified then return false,"reply did not demonstrate multiple fruit types" end
-    return true
-end
-
 task.spawn(function()
     hostSetthreadidentity(8)
     local index = 0
-    local bulkMode
     local previewRemaining = 0
     local previewFruits = {}
     local nextScan = 0
@@ -1788,7 +1763,6 @@ task.spawn(function()
                 continue
             end
             index = 0
-            if bulkMode == false then bulkMode = nil end
         end
         local preview = previewRemaining > 0
         if (active() and settings.SnipeEnabled or preview) and not state.HunterTeleporting and os.clock() >= nextScan then
@@ -1799,35 +1773,13 @@ task.spawn(function()
                 end
                 local selected = preview and previewFruits or settings.SnipeFruits
                 if #selected == 0 or (#settings.SnipeMutations == 0 and not settings.SnipeGiant1000) then previewRemaining=0; snipeStatus("Choose fruit types and mutations or Giant 1000%+","Setup Required");return end
-                local answer, scanLabel, selectedFruit
-                local bulk = false
-                local function recordCheck(label)
-                    state.SnipeChecks += 1
-                    state.SnipeLastCheck = os.time()
-                    snipeStatus(string.format("#%d %s",state.SnipeChecks,label),preview and "Dry Run" or "Scanning")
-                end
-                if #selected > 1 and bulkMode ~= false then
-                    recordCheck("All fruit types")
-                    answer = marketCall("groups","Fruit","Points",nil,true)
-                    local supported, reason = bulkFruitSnapshot(answer,bulkMode == true)
-                    bulkMode = supported
-                    if supported then
-                        bulk = true
-                        scanLabel = "All selected fruits"
-                        if preview then previewRemaining = 0 end
-                        snipeStatus("Bulk market scan verified | using one group request","Scanning")
-                    else
-                        snipeStatus("Bulk unavailable | " .. reason .. " | scanning one fruit at a time","Per-Fruit Fallback")
-                    end
-                end
-                if not bulk then
-                    index = index % #selected + 1
-                    selectedFruit = selected[index]
-                    scanLabel = selectedFruit
-                    if preview then previewRemaining -= 1 end
-                    recordCheck(string.format("%s (%d/%d)",selectedFruit,index,#selected))
-                    answer = marketCall("groups","Fruit","Points",selectedFruit,true)
-                end
+                index = index % #selected + 1
+                local scanLabel = selected[index]
+                if preview then previewRemaining -= 1 end
+                state.SnipeChecks += 1
+                state.SnipeLastCheck = os.time()
+                snipeStatus(string.format("#%d %s (%d/%d)",state.SnipeChecks,scanLabel,index,#selected),preview and "Dry Run" or "Scanning")
+                local answer = marketCall("groups","Fruit","Points",scanLabel,true)
                 if type(answer) ~= "table" or not answer.ok or type(answer.groups) ~= "table" then
                     local code = type(answer) == "table" and tostring(answer.code) or "No reply"
                     local reason = type(answer) == "table" and answer.ok and "groups payload missing" or marketReason(answer)
@@ -1841,7 +1793,7 @@ task.spawn(function()
                         snipeStatus(scanLabel .. " | skipped malformed listing group","Skipped")
                         continue
                     end
-                    if (bulk and table.find(selected,group.Name)) or group.Name == selectedFruit then
+                    if group.Name == scanLabel then
                         table.insert(matches,group)
                     end
                 end
@@ -1887,7 +1839,7 @@ task.spawn(function()
                         end
                     end
                 end
-                state.SnipeLastScan = {Fruit=scanLabel,At=state.SnipeLastCheck,Matches=passed,Preview=preview,Partial=answer.more==true,Bulk=bulk}
+                state.SnipeLastScan = {Fruit=scanLabel,At=state.SnipeLastCheck,Matches=passed,Preview=preview,Partial=answer.more==true}
                 if answer.more == true then snipeStatus(scanLabel .. " | server returned a partial market snapshot; more may exist") end
             end)
             if not ok then
