@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.20"
+local REVISION = "ZoneChop 2.21"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -140,7 +140,8 @@ local function wholePoints(value)
 end
 settings.SnipeEnabled = false
 settings.SnipeTargetGiant = true
-settings.SnipeTargetNebulaDivine = true
+settings.SnipeTargetNebula = true
+settings.SnipeTargetDivine = true
 settings.SnipeTotalLimit = 0
 settings.SnipeCaps = {}
 settings.SnipeFruits = table.clone(fruitNames)
@@ -158,27 +159,28 @@ if settingsExist then
         error("Unreadable ZoneChop settings preserved. Restore or rename " .. settingsPath)
     end
     do
-        -- Translate old saved filters once. New saves contain only the two target switches.
+        -- Translate earlier Market Snipe settings without expanding auto-buy.
         if saved.SnipeTargetGiant == nil and type(saved.SnipeGiant1000) == "boolean" then
             settings.SnipeTargetGiant = saved.SnipeGiant1000
         end
         local legacy = type(saved.SnipeMutations) == "table" and saved.SnipeMutations or nil
-        local hadNebula = not legacy or table.find(legacy,"Nebula") ~= nil
-        local hadDivine = not legacy or table.find(legacy,"Divine") ~= nil
-        if saved.SnipeTargetNebulaDivine == nil then
-            settings.SnipeTargetNebulaDivine = hadNebula or hadDivine
+        local combinedProfile = type(saved.SnipeTargetNebulaDivine) == "boolean"
+        for _, name in ipairs({"Nebula","Divine"}) do
+            local key = "SnipeTarget" .. name
+            if saved[key] == nil then
+                settings[key] = not combinedProfile and (not legacy or table.find(legacy,name) ~= nil)
+            end
         end
         for key, value in pairs(saved) do
             if type(value) == "boolean" and type(settings[key]) == "boolean" then settings[key] = value end
     
             if key == "SnipeCaps" and type(value) == "table" then
-                for _, category in ipairs({"NebulaDivine","Giant"}) do
+                for _, category in ipairs({"Nebula","Divine","Giant"}) do
                     if wholePoints(value[category]) then settings.SnipeCaps[category] = value[category] end
                 end
-                if saved.SnipeTargetNebulaDivine == nil and settings.SnipeCaps.NebulaDivine == nil then
-                    local nebula = hadNebula and wholePoints(value.Nebula) and value.Nebula or nil
-                    local divine = hadDivine and wholePoints(value.Divine) and value.Divine or nil
-                    settings.SnipeCaps.NebulaDivine = nebula and divine and math.min(nebula,divine) or nebula or divine
+                if combinedProfile and wholePoints(value.NebulaDivine) then
+                    settings.SnipeCaps.Nebula = settings.SnipeCaps.Nebula or value.NebulaDivine
+                    settings.SnipeCaps.Divine = settings.SnipeCaps.Divine or value.NebulaDivine
                 end
             end
             if key == "SnipeTotalLimit" and wholePoints(value) then settings[key] = value end
@@ -417,17 +419,21 @@ end
 function STATE.snipeCap(mutation, giant)
     local caps = settings.SnipeCaps
     local limit = settings.SnipeTargetGiant and snipeGiant(giant) and caps.Giant or nil
-    if settings.SnipeTargetNebulaDivine and caps.NebulaDivine ~= nil and type(mutation) == "string" then
+    if type(mutation) == "string" then
         local parts = Config.mutationParts(mutation)
-        if table.find(parts,"Nebula") and table.find(parts,"Divine") then
-            limit = limit and math.min(limit,caps.NebulaDivine) or caps.NebulaDivine
+        for _, name in ipairs({"Nebula","Divine"}) do
+            local cap = caps[name]
+            if settings["SnipeTarget" .. name] and cap ~= nil and table.find(parts,name) then
+                limit = limit and math.min(limit,cap) or cap
+            end
         end
     end
     return limit
 end
 
 local function snipeHasTargets()
-    return (settings.SnipeTargetNebulaDivine and settings.SnipeCaps.NebulaDivine ~= nil)
+    return (settings.SnipeTargetNebula and settings.SnipeCaps.Nebula ~= nil)
+        or (settings.SnipeTargetDivine and settings.SnipeCaps.Divine ~= nil)
         or (settings.SnipeTargetGiant and settings.SnipeCaps.Giant ~= nil)
 end
 local function snipeMatches(mutation, giant)
@@ -1029,7 +1035,8 @@ local uiOk, uiError = pcall(function()
                 end)
             end})
         end
-        targetRow("NebulaDivine","Nebula Divine")
+        targetRow("Nebula","Nebula")
+        targetRow("Divine","Divine")
         targetRow("Giant","Giant 1000%+")
     end
     snipeTab:CreateInput({name = "Total spending cap (0 = off)", numeric = true, min = 0,
