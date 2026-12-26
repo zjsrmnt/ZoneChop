@@ -1775,24 +1775,26 @@ local function bringFruitHome(plot, stillNeeded)
     local outward = center.Unit
     local sideways = Vector3.new(-outward.Z, 0, outward.X)
     local before = state.FruitSecured
-    local homeDepth = center.Magnitude - 12
-    local carryingNeeded = function() return stillNeeded() and player:GetAttribute("CarriedFruit") ~= nil end
+    local homeDepth = center.Magnitude - 18
+    local carryingNeeded = function() return active() and player:GetAttribute("CarriedFruit") ~= nil end
+    -- The last leg crosses the middle of the gate onto the lobby path.
+    state.FruitReturnPoint = outward * homeDepth + Vector3.new(0,3,0)
+    local extended = false
     while active() and carryingNeeded() do
         local _, _, current = characterParts()
         if not current then return false end
         local depth = math.max(homeDepth, current.Position:Dot(outward) - 90)
         local lateral = math.clamp((current.Position - center):Dot(sideways), -40, 40)
         local threats = carryThreats()
-        local options = {lateral, -40, -22, 0, 22, 40}
+        local options = depth <= center.Magnitude + 30 and {0} or {lateral, -40, -22, 0, 22, 40}
         local bestPoint, bestScore
         for _, lane in ipairs(options) do
             local point = outward * depth + sideways * lane + Vector3.new(0, 3, 0)
             local score = carryRouteScore(current.Position, point, threats)
             if not bestScore or score < bestScore then bestPoint, bestScore = point, score end
         end
-        state.FruitReturnPoint = outward * homeDepth + sideways * bestPoint:Dot(sideways) + Vector3.new(0, 3, 0)
         local detouring = math.abs(bestPoint:Dot(sideways) - lateral) > 8
-        status(detouring and "Avoiding players while returning fruit" or "Securing fruit before Zone 1")
+        status(depth == homeDepth and "Carrying fruit through the center exit" or detouring and "Avoiding players while returning fruit" or "Returning fruit to the lobby")
         if not walkTo(bestPoint, carryingNeeded) then
             if player:GetAttribute("CarriedFruit") ~= nil then return false end
             break
@@ -1800,19 +1802,25 @@ local function bringFruitHome(plot, stillNeeded)
         if depth == homeDepth then
             local deadline = os.clock() + 2
             while active() and carryingNeeded() and os.clock() < deadline do task.wait(0.05) end
-            if player:GetAttribute("CarriedFruit") ~= nil then return false end
+            if carryingNeeded() then
+                if extended then return false end
+                extended = true
+                homeDepth -= 16
+                state.FruitReturnPoint = outward * homeDepth + Vector3.new(0,3,0)
+            end
         end
     end
     if player:GetAttribute("CarriedFruit") ~= nil then return false end
-    local deadline = os.clock() + 1
+    local deadline = os.clock() + 3
     repeat updateSecuredFruitTools(false);if state.FruitSecured > before then break end;task.wait(0.05) until os.clock() >= deadline
     if state.FruitSecured > before then
-        state.LastFruitOutcome = "Secured " .. carried
+        state.LastFruitOutcome = "Secured " .. tostring(carried)
         status(state.LastFruitOutcome)
     else
         state.FruitLost = (state.FruitLost or 0) + 1
-        state.LastFruitOutcome = carried .. (TreeModule:GetAttribute("CurtainClosed") == true and " was lost during the tree reset" or " was stolen or lost before reaching safety")
+        state.LastFruitOutcome = "Delivery not confirmed for " .. tostring(carried)
         status(state.LastFruitOutcome)
+        return false
     end
     return true
 end
@@ -2027,50 +2035,64 @@ urgentFruitAvailable = function(current)
 end
 
 local function collectFruitDrop(plot, drop, index, fromChop)
-    local stillNeeded = function() return fruitTargetAllowed(drop, index) end
-    if not stillNeeded() or securedFruitCount() >= Config.InventoryMax.Fruits then return end
-    if not bringFruitHome(plot, stillNeeded) then return end
-    if dropAvailable(drop, index) then
-        if not approachForest(plot, stillNeeded) then
-            dropRetries[drop] = {Uid = drop:GetAttribute("FruitUid"), At = os.clock() + 12}
-            return
-        end
-        local _, humanoid = characterParts()
-        if not humanoid then return end
-        humanoid:UnequipTools()
-        status("Collecting " .. (drop:GetAttribute("Mutation") or "Normal") .. " " .. Trees.Zones[index].Fruit)
-        local prompt = drop:FindFirstChildWhichIsA("ProximityPrompt", true)
-        local retargeted = false
-        local pickupNeeded = function()
-            if not dropAvailable(drop, index) then return false end
-            if not fromChop and urgentFruitAvailable(drop) then
-                retargeted = true
-                return false
-            end
-            return true
-        end
-        if walkTo(drop:GetPivot().Position + Vector3.new(0, 3, 0), pickupNeeded)
-            and dropAvailable(drop, index) then
-            if settings.MutationHunter then
-                state.HunterPickupAttempt = {RunId = runId, Fruit = drop:GetAttribute("Fruit"), Mutation = drop:GetAttribute("Mutation"), At = os.clock()}
-            end
-            if settings.Puddles then return end
-            fireproximityprompt(prompt)
-            local untilAt = os.clock() + 2
-            while stillNeeded() and player:GetAttribute("CarriedFruit") == nil and os.clock() < untilAt do task.wait(0.1) end
-            if player:GetAttribute("CarriedFruit") ~= nil then
-                state.LastFruitPickup = {Fruit = drop:GetAttribute("Fruit"), Mutation = drop:GetAttribute("Mutation"), At = workspace:GetServerTimeNow()}
-            end
-            dropRetries[drop] = {Uid = drop:GetAttribute("FruitUid"), At = os.clock() + 12}
-            if not bringFruitHome(plot, stillNeeded) then return end
-        elseif not retargeted then
-            dropRetries[drop] = {Uid = drop:GetAttribute("FruitUid"), At = os.clock() + 12}
-        end
+    local uid = drop:GetAttribute("FruitUid")
+    local fruit, mutation = drop:GetAttribute("Fruit"), drop:GetAttribute("Mutation")
+    local function carrying() return player:GetAttribute("CarriedFruit") ~= nil end
+    local function pending()
+        return not settings.Puddles and not carrying() and drop.Parent ~= nil
+            and drop:GetAttribute("FruitUid") == uid and fruitTargetAllowed(drop,index)
     end
+    local function deliver()
+        state.LastFruitPickup = {Fruit = fruit, Mutation = mutation, At = workspace:GetServerTimeNow()}
+        return bringFruitHome(plot, carrying)
+    end
+    if carrying() then return deliver() end
+    if not pending() or securedFruitCount() >= Config.InventoryMax.Fruits then return false end
+    -- A freshly felled tree is already on the forest side of the entrance.
+    if not fromChop and not approachForest(plot, pending) then
+        dropRetries[drop] = {Uid = uid, At = os.clock() + 4}
+        return false
+    end
+    local _, humanoid = characterParts()
+    if not humanoid then return false end
+    humanoid:UnequipTools()
+    status("Picking up " .. (mutation or "Normal") .. " " .. Trees.Zones[index].Fruit)
+    local function pickupNeeded()
+        return pending() and dropAvailable(drop,index) and (fromChop or not urgentFruitAvailable(drop))
+    end
+    for attempt = 1, 3 do
+        if carrying() then return deliver() end
+        if not pending() then break end
+        if not fromChop and urgentFruitAvailable(drop) then return false end
+        local prompt = drop:FindFirstChildWhichIsA("ProximityPrompt",true)
+        if prompt and prompt.Enabled and pickupNeeded() then
+            local holder = prompt.Parent
+            local position = drop:GetPivot().Position
+            if typeof(holder) == "Instance" then
+                if holder:IsA("Attachment") then position = holder.WorldPosition
+                elseif holder:IsA("BasePart") then position = holder.Position end
+            end
+            local _, _, root = characterParts()
+            local target = root and Vector3.new(position.X, root.Position.Y, position.Z) or position
+            if walkTo(target, pickupNeeded) and pickupNeeded() and prompt.Parent and prompt.Enabled then
+                if settings.MutationHunter then
+                    state.HunterPickupAttempt = {RunId = runId, Fruit = fruit, Mutation = mutation, At = os.clock()}
+                end
+                fireproximityprompt(prompt)
+                local untilAt = os.clock() + 1.5
+                while not carrying() and active() and os.clock() < untilAt do task.wait(0.05) end
+                if carrying() then return deliver() end
+            end
+        end
+        task.wait(0.15)
+    end
+    if carrying() then return deliver() end
+    dropRetries[drop] = {Uid = uid, At = os.clock() + (fromChop and 0.35 or 4)}
+    return false
 end
 
 function STATE.collectAfterChop(plot, index, origin, id, before)
-    local deadline = os.clock() + (Trees.FallSeconds or 0) + 5
+    local deadline = os.clock() + (Trees.FallSeconds or 0) + 8
     status("Waiting for " .. Trees.Zones[index].Fruit .. " from Zone " .. index)
     while fruitAllowed(index) and TreeModule:GetAttribute("CurtainClosed") ~= true and os.clock() < deadline do
         if player:GetAttribute("CarriedFruit") ~= nil then
@@ -2094,12 +2116,13 @@ function STATE.collectAfterChop(plot, index, origin, id, before)
         end
         if best then
             state.FruitTarget = {Fruit = best:GetAttribute("Fruit"), Mutation = best:GetAttribute("Mutation"), Kind = "Drop"}
-            collectFruitDrop(plot, best, index, true)
-            return player:GetAttribute("CarriedFruit") == nil
+            if collectFruitDrop(plot, best, index, true) then return true end
+            if player:GetAttribute("CarriedFruit") ~= nil then return false end
         end
-        task.wait(0.12)
+        task.wait(0.08)
     end
-    return true
+    status("No confirmed fruit pickup in Zone " .. index)
+    return false
 end
 
 local function chopFruitTree(plot, tree, index)
@@ -2823,13 +2846,13 @@ task.spawn(function()
                     status("Waiting for your plot")
                     return
                 end
-                if settings.Puddles and not settings.AutoTrain then puddles.step(plot);return end
                 if player:GetAttribute("CarriedFruit") ~= nil then
                     state.FruitPhase = true
                     bringFruitHome(plot, function() return true end)
                     state.FruitPhase = false
                     return
                 end
+                if settings.Puddles and not settings.AutoTrain then puddles.step(plot);return end
                 if settings.AutoTrain then
                     if settings.MutationHunter and state.HunterGoalSecured and not settings.Puddles then finishMutationHunt() end
                     STATE.trainOrChop(plot)
