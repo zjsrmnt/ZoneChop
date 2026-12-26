@@ -521,7 +521,7 @@ local uiOk, uiError = pcall(function()
         state.TrainConsole = train:CreateConsole({name = "Training status", text = "Detects the Training sign and nearby stump automatically.", height = 88})
     end
     local fruitTab = window:CreateTab({name = "Fruit farm"})
-    toggles.FruitFarm = fruitTab:CreateToggle({name = "Chop And Collect On Tree Reset", description = "Collects available drops at any Strength; chops when strong enough", value = settings.FruitFarm, forgetState = true, callback = function(v) setSetting("FruitFarm", v) end})
+    toggles.FruitFarm = fruitTab:CreateToggle({name = "Chop And Collect On Tree Reset", description = "Picks up only fruit matching Chop per zone. Chopping also requires enough Force.", value = settings.FruitFarm, forgetState = true, callback = function(v) setSetting("FruitFarm", v) end})
     toggles.FruitPriority = fruitTab:CreateToggle({name = "Collect Rare Mutations As They Spawn", description = "Works with regular fruit farming off; chosen zones only, then resumes the Bunny cycle", value = settings.FruitPriority, forgetState = true, callback = function(v) setSetting("FruitPriority", v) end})
     local chosenLabels = {}
     for _, index in ipairs(settings.FruitZones) do table.insert(chosenLabels, labelByZone[index]) end
@@ -1869,6 +1869,7 @@ local dropRetries = setmetatable({}, {__mode = "k"})
 local treeRetries = setmetatable({}, {__mode = "k"})
 local function dropAvailable(drop, index)
     if not drop.Parent or not drop:IsA("Model") or not fruitTargetAllowed(drop, index) then return false end
+    if not STATE.canChop(drop, index) then return false end
     local info = Trees.Zones[index]
     if not info or drop:GetAttribute("Fruit") ~= info.Fruit then return false end
     local owner = drop:GetAttribute("OnlyFor")
@@ -2040,7 +2041,7 @@ local function collectFruitDrop(plot, drop, index, fromChop)
     local function carrying() return player:GetAttribute("CarriedFruit") ~= nil end
     local function pending()
         return not settings.Puddles and not carrying() and drop.Parent ~= nil
-            and drop:GetAttribute("FruitUid") == uid and fruitTargetAllowed(drop,index)
+            and drop:GetAttribute("FruitUid") == uid and fruitTargetAllowed(drop,index) and STATE.canChop(drop,index)
     end
     local function deliver()
         state.LastFruitPickup = {Fruit = fruit, Mutation = mutation, At = workspace:GetServerTimeNow()}
@@ -2062,7 +2063,7 @@ local function collectFruitDrop(plot, drop, index, fromChop)
     end
     for attempt = 1, 3 do
         if carrying() then return deliver() end
-        if not pending() then break end
+        if not pending() then return false end
         if not fromChop and urgentFruitAvailable(drop) then return false end
         local prompt = drop:FindFirstChildWhichIsA("ProximityPrompt",true)
         if prompt and prompt.Enabled and pickupNeeded() then
@@ -2084,6 +2085,7 @@ local function collectFruitDrop(plot, drop, index, fromChop)
                 if carrying() then return deliver() end
             end
         end
+        if not carrying() and not pending() then return false end
         task.wait(0.15)
     end
     if carrying() then return deliver() end
@@ -2100,20 +2102,27 @@ function STATE.collectAfterChop(plot, index, origin, id, before)
         end
         if securedFruitCount() >= Config.InventoryMax.Fruits then return false end
         local folder = workspace:FindFirstChild("GroundFruits")
-        local best, nearest = nil, 40
+        local best, nearest, excluded = nil, 40, false
         if folder then
             for _, drop in ipairs(folder:GetChildren()) do
-                if before[drop] == (drop:GetAttribute("FruitUid") or false) or not dropAvailable(drop, index) then continue end
+                if before[drop] == (drop:GetAttribute("FruitUid") or false) or not drop:IsA("Model") then continue end
                 local source = drop:GetAttribute("TreeId") or drop:GetAttribute("SourceTreeId")
-                if id ~= nil and source ~= nil then
-                    if tostring(source) == tostring(id) then best = drop; break end
+                local linked = id ~= nil and source ~= nil
+                if linked and tostring(source) ~= tostring(id) then continue end
+                if not dropAvailable(drop, index) then
+                    if linked and drop:GetAttribute("Fruit") == Trees.Zones[index].Fruit
+                        and drop:GetAttribute("Mutation") ~= nil and not STATE.canChop(drop, index) then
+                        excluded = true
+                    end
                     continue
                 end
+                if linked then best = drop; break end
                 local p = drop:GetPivot().Position
                 local distance = Vector3.new(p.X - origin.X, 0, p.Z - origin.Z).Magnitude
                 if distance < nearest then best, nearest = drop, distance end
             end
         end
+        if excluded and not best then return true end
         if best then
             state.FruitTarget = {Fruit = best:GetAttribute("Fruit"), Mutation = best:GetAttribute("Mutation"), Kind = "Drop"}
             if collectFruitDrop(plot, best, index, true) then return true end
