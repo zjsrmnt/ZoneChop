@@ -134,6 +134,7 @@ settings.SnipeMaxPrice = 1000
 settings.SnipeMutations = table.clone(snipeMutationOptions)
 settings.SnipeFruits = table.clone(fruitNames)
 settings.ZoneChop = {}
+settings.ZoneGiantMin = {}
 local settingsPath = "ChopTreeMossEggSettings-" .. player.UserId .. ".json"
 if type(isfile) == "function" and isfile(settingsPath) then
     local ok, saved = pcall(function() return HttpService:JSONDecode(readfile(settingsPath)) end)
@@ -146,6 +147,12 @@ if type(isfile) == "function" and isfile(settingsPath) then
                 for _, name in ipairs(value) do
                     if type(name) == "string" and (key == "SnipeFruits" and validFruitNames[name] or key == "SnipeMutations" and table.find(snipeMutationOptions, name))
                         and not table.find(settings[key], name) then table.insert(settings[key], name) end
+                end
+            end
+            if key == "ZoneGiantMin" and type(value) == "table" then
+                for i in ipairs(Trees.Zones) do
+                    local k = "zone" .. i
+                    if wholePoints(value[k]) and value[k] >= 1 then settings.ZoneGiantMin[k] = value[k] end
                 end
             end
             if key == "ZoneChop" and type(value) == "table" then
@@ -191,6 +198,10 @@ do
     function STATE.canChop(tree, index)
         local names = filters[index]
         if not names or names.none or not next(names) then return false end
+        local size = tonumber(tree:GetAttribute("Giant") or 0) or 0
+        if size > 0 then
+            return (names.all or names.giant) == true and size >= (settings.ZoneGiantMin["zone" .. index] or 1)
+        end
         if names.all then return true end
         local mutation = tree:GetAttribute("Mutation")
         if not mutation or mutation == "" or clean(mutation) == "normal" then
@@ -460,7 +471,7 @@ local uiOk, uiError = pcall(function()
             names[key] = name
             table.insert(options, name)
         end
-        for _, name in ipairs({"Normal","Glitched","Divine","Nebula","Astral","Candy Cane","Jolly"}) do add(name) end
+        for _, name in ipairs({"Normal","Giant","Glitched","Divine","Nebula","Astral","Candy Cane","Jolly"}) do add(name) end
         local function catalog(source)
             for field, list in pairs(source) do
                 if type(field) == "string" and field:lower():find("mutation") and type(list) == "table" then
@@ -495,6 +506,7 @@ local uiOk, uiError = pcall(function()
             for part in saved:gmatch("[^,]+") do add(part) end
         end
         table.sort(options)
+        local sizeBoxes, copiedMin = {}, nil
         local controls, copied, source, summary = {}, nil, nil, nil
         local function note(text)
             if summary then summary.Text = text end
@@ -512,6 +524,7 @@ local uiOk, uiError = pcall(function()
             source = zoneByLabel[from.value[1]]
             if not source or not controls[source] then copied = nil; note("Choose a source"); return end
             copied = table.clone(controls[source].value)
+            copiedMin = settings.ZoneGiantMin["zone" .. source] or 1
             note(string.format("Z%02d  ·  %d checked", source, #copied))
         end
         local function pasteZones()
@@ -521,6 +534,8 @@ local uiOk, uiError = pcall(function()
                 local index = zoneByLabel[label]
                 if index and index ~= source then
                     controls[index]:Set(table.clone(copied), true)
+                    settings.ZoneGiantMin["zone" .. index] = copiedMin
+                    sizeBoxes[index]:Set(tostring(copiedMin), true)
                     STATE.setChopFilter(index, #copied == #options and "All" or #copied == 0 and "None" or table.concat(copied, ","))
                     count += 1
                 end
@@ -575,6 +590,22 @@ local uiOk, uiError = pcall(function()
                     state.FruitRunRequested = true
                 end})
             controls[index] = dropdown
+            local key = "zone" .. index
+            sizeBoxes[index] = tab:CreateInput({
+                name = string.format("Zone %02d  -  Minimum Giant size (%%)", index),
+                description = "Check Giant above to include giants. Check only Giant for giants alone.",
+                numeric = true, min = 1, value = tostring(settings.ZoneGiantMin[key] or 1), forgetState = true,
+                validate = function(text)
+                    local n = tonumber(text)
+                    return wholePoints(n) and n >= 1, "Enter a whole percentage of 1 or more"
+                end,
+                callback = function(text)
+                    local n = tonumber(text)
+                    if initializing or not wholePoints(n) or n < 1 then return end
+                    settings.ZoneGiantMin[key] = n
+                    saveSettings()
+                    state.FruitRunRequested = true
+                end})
         end
     end
     local hunterTab = window:CreateTab({name = "Mutation hunter"})
