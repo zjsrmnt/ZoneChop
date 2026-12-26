@@ -451,7 +451,6 @@ local uiOk, uiError = pcall(function()
     fruitTab:CreateConsole({name = "Fruit Availability", text = table.concat(access, "\n"), height = 220})
     do
         local tab = window:CreateTab({name = "Chop per zone"})
-        tab:CreateConsole({name = "Tree mutations", height = 115, text = "Check mutations, then copy from one zone and paste into others. Any checked mutation in a stack counts. Normal means unmutated. Clear every check to stop chopping in that zone. Select farming zones in the fruit tab."})
         local names, options = {}, {}
         local function add(name)
             if type(name) ~= "string" then return end
@@ -496,7 +495,67 @@ local uiOk, uiError = pcall(function()
             for part in saved:gmatch("[^,]+") do add(part) end
         end
         table.sort(options)
-        local copied, source
+        local controls, copied, source, summary = {}, nil, nil, nil
+        local function note(text)
+            if summary then summary.Text = text end
+        end
+        local from = tab:CreateDropdown({name = "Copy from", options = table.clone(zoneOptions),
+            value = {zoneOptions[1]}, forgetState = true, callback = function(label)
+                if source and zoneByLabel[label] ~= source then
+                    copied, source = nil, nil
+                    note("Press Copy")
+                end
+            end})
+        local targets = tab:CreateDropdown({name = "Paste into", options = table.clone(zoneOptions),
+            multiSelect = true, value = {}, placeholder = "Choose zones", forgetState = true})
+        local function copyZone()
+            source = zoneByLabel[from.value[1]]
+            if not source or not controls[source] then copied = nil; note("Choose a source"); return end
+            copied = table.clone(controls[source].value)
+            note(string.format("Z%02d  ·  %d checked", source, #copied))
+        end
+        local function pasteZones()
+            if not copied or source ~= zoneByLabel[from.value[1]] then note("Copy a zone first"); return end
+            local count = 0
+            for _, label in ipairs(targets.value) do
+                local index = zoneByLabel[label]
+                if index and index ~= source then
+                    controls[index]:Set(table.clone(copied), true)
+                    STATE.setChopFilter(index, #copied == #options and "All" or #copied == 0 and "None" or table.concat(copied, ","))
+                    count += 1
+                end
+            end
+            if count == 0 then note("Pick other zones"); return end
+            saveSettings()
+            state.FruitRunRequested = true
+            note("Updated " .. count .. (count == 1 and " zone" or " zones"))
+        end
+        tab:CreateCustom({name = "Transfer checklist", value = false, height = 36, forgetState = true,
+            render = function(frame, control)
+                local function button(title, offset, fill, ink, action)
+                    local b = Instance.new("TextButton")
+                    b.Size = UDim2.fromOffset(62, 28)
+                    b.Position = UDim2.fromOffset(offset, 4)
+                    b.BackgroundColor3, b.TextColor3 = fill, ink
+                    b.Text, b.TextSize, b.Font = title, 13, Enum.Font.GothamMedium
+                    b.BorderSizePixel = 0
+                    b.Parent = frame
+                    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+                    control:Connect(b.Activated, action)
+                end
+                button("Copy", 0, Color3.fromRGB(51,65,73), Color3.fromRGB(239,248,246), copyZone)
+                button("Paste", 68, Color3.fromRGB(141,225,185), Color3.fromRGB(15,48,39), pasteZones)
+                summary = Instance.new("TextLabel")
+                summary.Position = UDim2.fromOffset(140, 0)
+                summary.Size = UDim2.new(1,-140,1,0)
+                summary.BackgroundTransparency = 1
+                summary.TextXAlignment = Enum.TextXAlignment.Left
+                summary.TextTruncate = Enum.TextTruncate.AtEnd
+                summary.TextColor3 = Color3.fromRGB(155,170,175)
+                summary.TextSize, summary.Font = 12, Enum.Font.Gotham
+                summary.Text = "Press Copy"
+                summary.Parent = frame
+            end})
         for index in ipairs(Trees.Zones) do
             local saved = settings.ZoneChop["zone" .. index]
             local selected, checked = {}, {}
@@ -515,18 +574,7 @@ local uiOk, uiError = pcall(function()
                     saveSettings()
                     state.FruitRunRequested = true
                 end})
-            tab:CreateButton({name = "Copy from " .. labelByZone[index], callback = function()
-                copied, source = table.clone(dropdown.value), index
-                window:Notify({title = "Checklist copied", content = labelByZone[index] .. " (" .. #copied .. " checked)"})
-            end})
-            tab:CreateButton({name = "Paste into " .. labelByZone[index], callback = function()
-                if not copied then
-                    window:Notify({title = "Nothing copied", content = "Copy a zone checklist first."})
-                    return
-                end
-                dropdown:Set(table.clone(copied))
-                window:Notify({title = "Checklist pasted", content = labelByZone[source] .. " -> " .. labelByZone[index] .. " (" .. #copied .. " checked)"})
-            end})
+            controls[index] = dropdown
         end
     end
     local hunterTab = window:CreateTab({name = "Mutation hunter"})
