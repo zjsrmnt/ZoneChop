@@ -3159,15 +3159,25 @@ do
         return label
     end
 
-    local function trainingAtPad()
-        if not active() or not settings.AutoTrain or not state.TrainOnPad
-            or state.TrainBlocked or state.FruitPhase or state.PuddlesPhase or state.HunterTeleporting then return false end
+    local function trainingBubbleBlocker()
+        if not active() then return "main automation is off" end
+        if not settings.AutoTrain then return "Auto Train is off" end
+        if state.TrainBlocked then return "a chopping target is ready" end
+        if state.TrainTravel or state.FruitPhase or state.FruitRouteActive or state.PuddlesPhase
+            or state.HunterTeleporting or player:GetAttribute("CarriedFruit") ~= nil then
+            return "travel or fruit work is active"
+        end
         local _, humanoid, root = characterParts()
-        local plot = state.TrainPlot
-        return root and humanoid and humanoid.Health > 0 and state.TrainRoot == root
-            and STATE.ownsBase(plot) and Zones.plotAt(root.Position) == plot
-            and state.TrainPoint and (root.Position - state.TrainPoint).Magnitude <= 1.5
-            and state.TrainPad and state.TrainPad:IsDescendantOf(workspace)
+        if not root or not humanoid or humanoid.Health <= 0 then return "waiting for character" end
+        local plot = Zones.plotOf(player)
+        if not STATE.ownsBase(plot) or Zones.plotAt(root.Position) ~= plot then return "outside your own base" end
+        return nil
+    end
+
+    -- A live, recognized training popup establishes that it can be acted on.
+    -- Standing beside the pad can be valid even before Auto Train marks arrival.
+    local function trainingAtPad()
+        return trainingBubbleBlocker() == nil
     end
 
     -- Replay the old hit checks without sending input, so the log identifies a real blocker.
@@ -3313,7 +3323,8 @@ do
             local details = result and "eligible by multiplier" or reason or "training Pop button not identified"
             if button and button ~= playerGui and livePop(button) then
                 details ..= " | " .. STATE.bubbleHitStatus(playerGui,button)
-                if not trainingAtPad() then details ..= " | outside active training" end
+                local blocker = trainingBubbleBlocker()
+                if blocker then details ..= " | " .. blocker end
             end
             local key = value .. ":" .. label.Name .. ":" .. details
             if state.BubbleLogSeen[key] then continue end
