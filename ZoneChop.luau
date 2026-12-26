@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.13"
+local REVISION = "ZoneChop 2.14"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -638,7 +638,7 @@ local uiOk, uiError = pcall(function()
     end
     local fruitTab = window:CreateTab({name = "Fruit Farm & Zones"})
     toggles.FruitFarm = fruitTab:CreateToggle({name = "Chop And Collect On Tree Reset", description = "Uses the zone checklists below to chop and collect matching fruit. Chopping requires enough Force.", value = settings.FruitFarm, forgetState = true, callback = function(v) setSetting("FruitFarm", v) end})
-    toggles.FruitPriority = fruitTab:CreateToggle({name = "Collect Rare Mutations As They Spawn", description = "Works with regular fruit farming off; chosen zones only, then resumes the Bunny cycle", value = settings.FruitPriority, forgetState = true, callback = function(v) setSetting("FruitPriority", v) end})
+    toggles.FruitPriority = fruitTab:CreateToggle({name = "Prioritize Checked Mutations Across All Zones", description = "Scans distant zones and interrupts lower-priority work for mutations checked in each zone.", value = settings.FruitPriority, forgetState = true, callback = function(v) setSetting("FruitPriority", v) end})
     local chosenLabels = {}
     for _, index in ipairs(settings.FruitZones) do table.insert(chosenLabels, labelByZone[index]) end
     state.FruitZoneControl = fruitTab:CreateDropdown({name = "Zones And Fruits To Farm", options = zoneOptions, multiSelect = true, value = chosenLabels, forgetState = true, callback = function(labels)
@@ -1881,7 +1881,13 @@ local function fruitAllowed(index)
         and table.find(settings.FruitZones, index) ~= nil
 end
 
+local function priorityMutation(target)
+    local mutation = target:GetAttribute("Mutation")
+    return (mutation and mutation ~= "" and mutation ~= "Normal") or (tonumber(target:GetAttribute("Giant")) or 0) > 0
+end
+
 local function fruitTargetAllowed(target, index)
+    if settings.FruitPriority and active() and not puddlesPriority() and Trees.Zones[index] and priorityMutation(target) then return true end
     if settings.MutationHunter then return fruitAllowed(index) and isRareFruit(target) end
     return fruitAllowed(index) and (settings.FruitFarm or (settings.FruitPriority and isRareFruit(target)))
 end
@@ -1959,18 +1965,23 @@ task.spawn(function()
         if active() and not puddlesPriority() and (settings.FruitFarm or settings.FruitPriority or settings.MutationHunter) then
             local scanned, scanError = pcall(function()
             local scanZones = effectiveFruitZones()
+            if settings.FruitPriority then
+                scanZones = {}
+                for index in ipairs(Trees.Zones) do scanZones[index] = index end
+            end
             local resetNow = TreeModule:GetAttribute("CurtainOpenAt") or 0
             if settings.MutationHunter and state.HunterObservationReset ~= resetNow then
                 state.HunterObservationReset = resetNow
                 STATE.resetHunterScan()
             end
-            if settings.MutationHunter and state.FruitPhase and state.FruitTarget then
+            if not settings.FruitPriority and settings.MutationHunter and state.FruitPhase and state.FruitTarget then
                 local targetZone = state.FruitTarget.Index or zoneByFruit[state.FruitTarget.Fruit]
                 if targetZone then scanZones = {targetZone} end
             end
             local visited = 0
             for _, index in ipairs(scanZones) do
-                if not fruitAllowed(index) then break end
+                if not active() or puddlesPriority() then break end
+                if not settings.FruitPriority and not fruitAllowed(index) then continue end
                 local point = zoneStreamPoint(index)
                 if point then
                     state.FruitZoneLoading = Trees.Zones[index].Fruit
@@ -1991,7 +2002,7 @@ task.spawn(function()
                 end
                 visited += 1
                 local located = state.HunterLocatedTarget
-                if settings.MutationHunter and located and located.Drop and located.Drop.Parent and not state.FruitPhase then break end
+                if not settings.FruitPriority and settings.MutationHunter and located and located.Drop and located.Drop.Parent and not state.FruitPhase then break end
                 task.wait(settings.MutationHunter and 0.04 or 0.15)
             end
             if settings.MutationHunter and visited == #Trees.Zones then
@@ -2190,7 +2201,7 @@ local function targetAvailable(entry)
     return treeAvailable(entry.Drop, entry.Index)
 end
 
-local function availableFruitTargets(includeTrees, rareOnly, treesOnly)
+local function availableFruitTargets(includeTrees, rareOnly, treesOnly, mutationsOnly)
     local _, _, root = characterParts()
     local ranked = {}
     local function add(target, index, kind)
@@ -2202,19 +2213,24 @@ local function availableFruitTargets(includeTrees, rareOnly, treesOnly)
     if folder then
         for _, drop in ipairs(folder:GetChildren()) do
             local index = STATE.dropZone(drop)
-            if dropAvailable(drop, index) and (not rareOnly or isRareFruit(drop)) then add(drop, index, "Drop") end
+            if dropAvailable(drop, index) and (not mutationsOnly or priorityMutation(drop)) and (not rareOnly or isRareFruit(drop)) then add(drop, index, "Drop") end
         end
     end
     local lobby = workspace:FindFirstChild("Lobby")
     local zones = lobby and lobby:FindFirstChild("TreeZones")
     if zones and fruitAxe() then
-        for _, index in ipairs(effectiveFruitZones()) do
+        local indices = effectiveFruitZones()
+        if settings.FruitPriority then
+            indices = {}
+            for index in ipairs(Trees.Zones) do indices[index] = index end
+        end
+        for _, index in ipairs(indices) do
             if not STATE.zoneStrength(index) then continue end
             local zone = zones:FindFirstChild("Zone" .. index)
             local trees = zone and zone:FindFirstChild("Trees")
             if trees then
                 for _, tree in ipairs(trees:GetChildren()) do
-                    if treeAvailable(tree, index) and (not rareOnly or isRareFruit(tree))
+                    if treeAvailable(tree, index) and (not mutationsOnly or priorityMutation(tree)) and (not rareOnly or isRareFruit(tree))
                         and (includeTrees or ((settings.FruitPriority or settings.MutationHunter) and isRareFruit(tree))) then add(tree, index, "Tree") end
                 end
             end
@@ -2293,24 +2309,28 @@ local function hunterScanSummary()
     return covered, seenCount, best
 end
 
-local nextRareScan = 0
-local cachedRareTarget
-urgentFruitAvailable = function(current)
-    if settings.AutoTrain or puddlesPriority() then return false end
-    if not active() or (not settings.FruitPriority and not settings.MutationHunter)
-        or #effectiveFruitZones() == 0 or TreeModule:GetAttribute("CurtainClosed") == true
-        or securedFruitCount() >= Config.InventoryMax.Fruits then return false end
-    if state.FruitResetWait and workspace:GetServerTimeNow() < state.FruitResetWait then return false end
-    if os.clock() >= nextRareScan then
-        nextRareScan = os.clock() + 0.25
-        cachedRareTarget = availableFruitTargets(false, true)[1]
+local readyFruitTarget
+local nextMutationScan = 0
+local mutationTargets = {}
+local function urgentMutationTarget()
+    if not active() or puddlesPriority() or not settings.FruitPriority
+        or TreeModule:GetAttribute("CurtainClosed") == true or securedFruitCount() >= Config.InventoryMax.Fruits then return nil end
+    if os.clock() >= nextMutationScan then
+        nextMutationScan = os.clock() + 0.2
+        mutationTargets = availableFruitTargets(true, false, false, true)
     end
-    if not cachedRareTarget or not targetAvailable(cachedRareTarget) then return false end
+    return readyFruitTarget and readyFruitTarget(mutationTargets, true)
+end
+
+urgentFruitAvailable = function(current)
+    local best = urgentMutationTarget()
+    if not best then return false end
     if not current then return true end
-    if cachedRareTarget.Drop == current then return false end
-    local priority = fruitPriority(current)
-    return cachedRareTarget.Multiplier > priority.Multiplier
-        or (cachedRareTarget.Multiplier == priority.Multiplier and cachedRareTarget.Price > priority.Price)
+    if best.Drop == current then return false end
+    if not priorityMutation(current) then return true end
+    local existing = fruitPriority(current)
+    return best.Multiplier > existing.Multiplier
+        or (best.Multiplier == existing.Multiplier and best.Price > existing.Price)
 end
 
 local function collectFruitDrop(plot, drop, index, fromChop, sourceId)
@@ -2376,7 +2396,7 @@ function STATE.collectAfterChop(plot, index, origin, id, before)
     local deadline = os.clock() + (Trees.FallSeconds or 0) + 8
     local fallbackAt = os.clock()+0.45
     status("Waiting for " .. Trees.Zones[index].Fruit .. " from Zone " .. index)
-    while fruitAllowed(index) and TreeModule:GetAttribute("CurtainClosed") ~= true and os.clock() < deadline do
+    while active() and not puddlesPriority() and (fruitAllowed(index) or settings.FruitPriority) and TreeModule:GetAttribute("CurtainClosed") ~= true and os.clock() < deadline do
         if player:GetAttribute("CarriedFruit") ~= nil then
             return bringFruitHome()
         end
@@ -2698,14 +2718,14 @@ task.spawn(function()
     end
 end)
 
-local function readyFruitTarget(entries)
+readyFruitTarget = function(entries, mutationsOnly)
     local _, human, root = characterParts()
     if not human or human.Health <= 0 or not root then return nil end
     local _, _, exit = STATE.gate()
     if settings.AutoTrain and not exit then return nil end
     local closesAt = TreeModule:GetAttribute("CurtainNextClose")
     for _,candidate in ipairs(entries) do
-        if not targetAvailable(candidate) then continue end
+        if not targetAvailable(candidate) or (mutationsOnly and not priorityMutation(candidate.Drop)) then continue end
         if type(closesAt)=="number" and exit then
             local position=candidate.Drop:GetPivot().Position
             local travel=((position-root.Position).Magnitude+(exit-position).Magnitude)/math.max(8,human.WalkSpeed*0.5)
@@ -2727,9 +2747,9 @@ local function farmFruitPass(plot, dropsOnly, initial)
         end
         local entries=previousTarget or availableFruitTargets(not dropsOnly,settings.MutationHunter,settings.AutoTrain and not dropsOnly)
         previousTarget=nil
-        if #entries==0 then return true end
+        if #entries==0 and not urgentMutationTarget() then return true end
         local closesAt = TreeModule:GetAttribute("CurtainNextClose")
-        local entry = readyFruitTarget(entries)
+        local entry = urgentMutationTarget() or readyFruitTarget(entries)
         if not entry then
             state.FruitResetWait=closesAt and math.min(closesAt,workspace:GetServerTimeNow()+2)
             status("Waiting for a safe fruit trip")
@@ -2756,8 +2776,10 @@ end
 
 -- Only a target ready for immediate dispatch can interrupt training.
 function STATE.farmTarget()
-    if TreeModule:GetAttribute("CurtainClosed") == true or not fruitAxe() then return nil end
+    if TreeModule:GetAttribute("CurtainClosed") == true then return nil end
     if puddlesPriority() then return puddles.findTree(true) end
+    local priority = urgentMutationTarget()
+    if priority then return priority, {priority} end
     if not (settings.FruitFarm or settings.FruitPriority or settings.MutationHunter) then return nil end
     if settings.MutationHunter and state.HunterGoalSecured then return nil end
     if securedFruitCount() >= Config.InventoryMax.Fruits then return nil end
@@ -3479,6 +3501,11 @@ task.spawn(function()
                 if settings.AutoTrain then
                     if settings.MutationHunter and state.HunterGoalSecured and not puddlesPriority() then finishMutationHunt() end
                     STATE.trainOrChop(plot)
+                    return
+                end
+                local priority = urgentMutationTarget()
+                if priority then
+                    STATE.runFruit(plot, false, {priority})
                     return
                 end
                 if hatchReady(plot) then return end
