@@ -550,7 +550,7 @@ local uiOk, uiError = pcall(function()
                 if index and index ~= source then
                     controls[index]:Set(table.clone(copied), true)
                     settings.ZoneGiantMin["zone" .. index] = copiedMin
-                    sizeBoxes[index]:Set(copiedMin and tostring(copiedMin) or "", true)
+                    if sizeBoxes[index] then sizeBoxes[index].Text = copiedMin and tostring(copiedMin) or "" end
                     STATE.setChopFilter(index, #copied == #options and "All" or #copied == 0 and "None" or table.concat(copied, ","))
                     count += 1
                 end
@@ -606,20 +606,53 @@ local uiOk, uiError = pcall(function()
                 end})
             controls[index] = dropdown
             local key = "zone" .. index
-            sizeBoxes[index] = tab:CreateInput({
-                name = string.format("Zone %02d Giant override (%%)", index),
-                description = "Clear to use the global minimum.",
-                placeholder = "Global", value = settings.ZoneGiantMin[key] and tostring(settings.ZoneGiantMin[key]) or "", forgetState = true,
-                validate = function(text)
-                    if text:match("^%s*$") then return true end
-                    return validSize(text)
-                end,
-                callback = function(text)
-                    if initializing or (not text:match("^%s*$") and not validSize(text)) then return end
+            local function attachSize(row)
+                if row.name ~= "Giant" then return end
+                local function savedText()
+                    return settings.ZoneGiantMin[key] and tostring(settings.ZoneGiantMin[key]) or ""
+                end
+                row.interact.Size = UDim2.new(1, -110, 1, 0)
+                local box = Instance.new("TextBox")
+                box.Name = "GiantMinimum"
+                box.AnchorPoint = Vector2.new(1, 0.5)
+                box.Position = UDim2.new(1, -24, 0.5, 0)
+                box.Size = UDim2.new(0, 82, 1, -4)
+                box.BackgroundColor3 = Color3.fromRGB(37, 53, 58)
+                box.TextColor3 = Color3.fromRGB(171, 241, 209)
+                box.PlaceholderColor3 = Color3.fromRGB(191, 205, 209)
+                box.PlaceholderText = "Global"
+                box.Font, box.TextSize = Enum.Font.GothamMedium, 13
+                box.ClearTextOnFocus = false
+                box.Text, box.ZIndex, box.BorderSizePixel = savedText(), 52, 0
+                box.Parent = row.frame
+                Instance.new("UICorner", box).CornerRadius = UDim.new(0, 6)
+                local unit = Instance.new("TextLabel")
+                unit.Position, unit.Size = UDim2.new(1,-23,0,0), UDim2.new(0,21,1,0)
+                unit.BackgroundTransparency, unit.Text, unit.TextSize = 1, "%", 12
+                unit.TextColor3, unit.ZIndex, unit.Parent = box.PlaceholderColor3, 52, row.frame
+                sizeBoxes[index] = box
+                table.insert(row.connections, box.FocusLost:Connect(function()
+                    if sizeBoxes[index] ~= box then return end
+                    local text = box.Text:match("^%s*(.-)%s*$")
+                    if text ~= "" and not validSize(text) then
+                        box.Text = savedText()
+                        window:Notify({title = "Invalid Giant size", content = "Enter a positive whole percentage or clear to use Global."})
+                        return
+                    end
                     settings.ZoneGiantMin[key] = tonumber(text)
+                    box.Text = savedText()
                     saveSettings()
                     state.FruitRunRequested = true
-                end})
+                end))
+            end
+            -- Rayfield builds longer option lists on first open.
+            local build = dropdown._buildOption
+            dropdown._buildOption = function(name)
+                local row = build(name)
+                attachSize(row)
+                return row
+            end
+            for _, row in ipairs(dropdown._optionFrames) do attachSize(row) end
         end
     end
     local hunterTab = window:CreateTab({name = "Mutation hunter"})
