@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.2"
+local REVISION = "ZoneChop 2.3"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -621,6 +621,7 @@ local uiOk, uiError = pcall(function()
             STATE.resetTraining()
             STATE.trainMessage(v and "Checking for trees" or "Training off")
         end})
+        state.TrainingBubbleConsole = train:CreateConsole({name = "Free training bubbles", text = "Checks for a verified free bubble while training.", height = 70})
         state.TrainConsole = train:CreateConsole({name = "Training status", text = "Detects the Training sign and nearby stump automatically.", height = 88})
     end
     local fruitTab = window:CreateTab({name = "Fruit farm"})
@@ -2796,6 +2797,172 @@ function STATE.trainOrChop(plot)
     end
     STATE.trainStep(plot)
 end
+
+do
+    local freeMultipliers = {["x1.8"]=true, ["x2.4"]=true, ["x5"]=true}
+    local clicked = setmetatable({}, {__mode="k"})
+    local inputService = game:GetService("UserInputService")
+    local input
+    local failedInput = false
+
+    local function bubbleStatus(message)
+        STATE.report("TrainingBubbleStatus", state.TrainingBubbleConsole, message, true)
+    end
+
+    local function compact(text)
+        return text:lower():gsub("[^%w]", "")
+    end
+
+    local function paidMarker(text)
+        local key = compact(text)
+        return key:find("robux",1,true) or key:find("purchase",1,true)
+            or key:find("premium",1,true) or key:find("price",1,true)
+            or key:find("checkout",1,true) or key:find("buy",1,true)
+            or key:find("paid",1,true) or key:find("productid",1,true)
+    end
+
+    local function multiplier(text)
+        return text:lower():gsub("×","x"):gsub("%s","")
+    end
+
+    local function attributesAreSafe(node)
+        for key,value in pairs(node:GetAttributes()) do
+            local name = compact(key)
+            if name == "robuxcost" or name == "robuxprice" then
+                if value ~= 0 then return false end
+            elseif paidMarker(key) or name == "cost" or name == "currency" or name == "gamepassid" then
+                return false
+            elseif type(value) == "string" and paidMarker(value) then
+                return false
+            end
+        end
+        return true
+    end
+
+    function STATE.freeTrainingBubble(button, playerGui)
+        if not button:IsA("GuiButton") or not button.Active or not button.Interactable or button.Modal then return nil end
+        -- A free-looking multiplier is insufficient. Require an explicit zero Robux cost on the button.
+        if button:GetAttribute("RobuxCost") ~= 0 or button:GetAttribute("IsFree") == false then return nil end
+        local node, training, bubble, screen = button, false, false, nil
+        while node and node ~= playerGui do
+            local name = compact(node.Name)
+            if paidMarker(name) or not attributesAreSafe(node) then return nil end
+            if node:IsA("GuiObject") and (not node.Visible or not node.Interactable) then return nil end
+            if node:IsA("ScreenGui") then
+                if not node.Enabled then return nil end
+                screen = node
+            end
+            training = training or name:find("training",1,true) ~= nil or node:GetAttribute("TrainingBubble") == true
+            bubble = bubble or name:find("bubble",1,true) ~= nil or node:GetAttribute("TrainingBubble") == true
+            node = node.Parent
+        end
+        if node ~= playerGui or not (training and bubble and screen) then return nil end
+        local label
+        local function inspectText(object)
+            if paidMarker(object.Name) or not attributesAreSafe(object) then return false end
+            if object:IsA("TextLabel") or object:IsA("TextButton") then
+                local value = multiplier(object.Text)
+                if value ~= "" and value ~= "free" then
+                    if not freeMultipliers[value] or (label and label ~= value) then return false end
+                    label = value
+                end
+            end
+            return true
+        end
+        if not inspectText(button) then return nil end
+        local card = button.Parent:IsA("GuiObject") and button.Parent or button
+        for _, child in ipairs(card:GetDescendants()) do
+            if child == button then continue end
+            if child:IsA("GuiButton") or not inspectText(child) then return nil end
+            -- A separate image may be an unlabeled currency icon. Leave ambiguous cards alone.
+            if child:IsA("ImageLabel") and child.Image ~= "" then return nil end
+        end
+        return label
+    end
+
+    local function trainingAtPad()
+        if not active() or not settings.AutoTrain or not state.TrainOnPad or not state.TrainConfirmed
+            or state.TrainBlocked or state.FruitPhase or state.PuddlesPhase or state.HunterTeleporting then return false end
+        local _, humanoid, root = characterParts()
+        local plot = state.TrainPlot
+        return root and humanoid and humanoid.Health > 0 and state.TrainRoot == root
+            and STATE.ownsBase(plot) and Zones.plotAt(root.Position) == plot
+            and state.TrainPoint and (root.Position - state.TrainPoint).Magnitude <= 1.5
+            and state.TrainPad and state.TrainPad:IsDescendantOf(workspace)
+    end
+
+    function STATE.tryTrainingBubble(playerGui)
+        if failedInput or not trainingAtPad() then return false end
+        if inputService.MouseBehavior ~= Enum.MouseBehavior.Default or inputService:GetFocusedTextBox() then return false end
+        local verified = false
+        for _, button in ipairs(playerGui:GetDescendants()) do
+            local label = STATE.freeTrainingBubble(button, playerGui)
+            if not label then continue end
+            verified = true
+            if clicked[button] then continue end
+            local size = button.AbsoluteSize
+            if size.X <= 1 or size.Y <= 1 then continue end
+            local point = button.AbsolutePosition + size * 0.5
+            local hits = playerGui:GetGuiObjectsAtPosition(math.floor(point.X), math.floor(point.Y))
+            local top = hits[1]
+            if not top or (top ~= button and not top:IsDescendantOf(button)) or not table.find(hits,button) then continue end
+            local overlap = false
+            for _, hit in ipairs(hits) do
+                if hit ~= button and not hit:IsDescendantOf(button) and (hit:IsA("GuiButton") or hit.Active) then
+                    overlap = true
+                    break
+                end
+            end
+            if overlap then continue end
+            if not input then
+                local ok, candidate = pcall(function()
+                    local virtualInput = inputService:CreateVirtualInput()
+                    virtualInput.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
+                    return virtualInput
+                end)
+                if not ok or not candidate then
+                    failedInput = true
+                    bubbleStatus("Free bubble verified. Virtual mouse input unavailable in this client.")
+                    return false
+                end
+                input = candidate
+            end
+            if not trainingAtPad() or not STATE.freeTrainingBubble(button, playerGui) then return false end
+            clicked[button] = true
+            local ok = pcall(function()
+                input:SendMouseButton(point, Enum.UserInputType.MouseButton1, true, 0)
+                input:SendMouseButton(point, Enum.UserInputType.MouseButton1, false, 0)
+            end)
+            if not ok then
+                failedInput = true
+                bubbleStatus("Bubble input blocked by Roblox. Auto-click paused for this run.")
+                return false
+            end
+            bubbleStatus("Clicked verified free " .. label .. " bubble")
+            return true
+        end
+        if not verified then bubbleStatus("Waiting for a verified free training bubble") end
+        return false
+    end
+
+    task.spawn(function()
+        while STATE.alive() do
+            if trainingAtPad() then
+                local gui = player:FindFirstChildOfClass("PlayerGui")
+                if gui then
+                    local ok = pcall(STATE.tryTrainingBubble,gui)
+                    if not ok then
+                        failedInput = true
+                        bubbleStatus("Bubble UI could not be verified. Auto-click paused for this run.")
+                    end
+                end
+            end
+            task.wait(0.2)
+        end
+    end)
+end
+
+
 
 local lastFruitReset
 local nextFruitFallback = 0
