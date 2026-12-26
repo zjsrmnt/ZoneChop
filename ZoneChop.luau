@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.8"
+local REVISION = "ZoneChop 2.9"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -18,7 +18,7 @@ local api = {
     queueonteleport=queueonteleport, queue_on_tp=queue_on_tp, queueontp=queueontp,
     setthreadidentity=setthreadidentity, set_thread_identity=set_thread_identity,
     setidentity=setidentity, setthreadcontext=setthreadcontext, syn=syn,
-    fireproximityprompt=fireproximityprompt
+    fireproximityprompt=fireproximityprompt, firesignal=firesignal, getconnections=getconnections
 }
 local function executorFunction(names)
     for _, name in ipairs(names) do
@@ -626,7 +626,7 @@ local uiOk, uiError = pcall(function()
             state.BubbleLogSeen = {}
             print("[ZoneChop] Collecting training bubble information for 15 seconds.")
         end})
-        state.TrainingBubbleConsole = train:CreateConsole({name = "Free training bubbles", text = "Diagnostics only. No automatic taps. Use the log button while training.", height = 70})
+        state.TrainingBubbleConsole = train:CreateConsole({name = "Free training bubbles", text = "Background activation for training bubbles. Skips x50, x1000 and x10000.", height = 70})
         state.TrainConsole = train:CreateConsole({name = "Training status", text = "Detects the Training sign and nearby stump automatically.", height = 88})
     end
     local fruitTab = window:CreateTab({name = "Fruit farm"})
@@ -2804,54 +2804,23 @@ function STATE.trainOrChop(plot)
 end
 
 do
-    local freeMultipliers = {["x1.5"]=true, ["x2.3"]=true, ["x1.6"]=true, ["x1.8"]=true, ["x1.9"]=true, ["x2"]=true, ["x2.1"]=true, ["x2.2"]=true, ["x2.4"]=true, ["x5"]=true}
+    local ignored = {[50]=true, [1000]=true, [10000]=true}
+    local activated = setmetatable({}, {__mode="k"})
+    local dispatchSignal = executorFunction({"firesignal"})
+    local inspectListeners = executorFunction({"getconnections"})
+    local dispatchBlocked = false
 
     local function bubbleStatus(message)
         STATE.report("TrainingBubbleStatus", state.TrainingBubbleConsole, message, true)
     end
 
-    local function compact(text)
-        return text:lower():gsub("[^%w]", "")
-    end
-
-    local function paidMarker(text)
-        local key = compact(text)
-        return key:find("robux",1,true) or key:find("purchase",1,true)
-            or key:find("premium",1,true) or key:find("price",1,true)
-            or key:find("checkout",1,true) or key:find("buy",1,true)
-            or key:find("paid",1,true) or key:find("productid",1,true)
-    end
-
     local function multiplier(text)
-        return text:lower():gsub("×","x"):gsub("[%s,]","")
+        local cleaned = text:lower():gsub("×","x"):gsub("[%s,]","")
+        local digits = cleaned:match("^x(%d+%.?%d*)$")
+        local value = digits and tonumber(digits)
+        if not value or value <= 0 or value == math.huge then return nil end
+        return "x" .. tostring(value), value
     end
-
-    local function attributesAreSafe(node)
-        for key,value in pairs(node:GetAttributes()) do
-            local name = compact(key)
-            if name == "robuxcost" or name == "robuxprice" then
-                if value ~= 0 then return false end
-            elseif name == "isfree" or name == "free" or name == "freetrainingboost" then
-                if value ~= true then return false end
-            elseif name == "ispaid" or name == "requiresrobux" or name == "requirespurchase" then
-                if value ~= false then return false end
-            elseif paidMarker(key) or name == "cost" or name == "currency" or name == "gamepassid" then
-                return false
-            elseif type(value) == "string" and paidMarker(value) then
-                return false
-            end
-        end
-        return true
-    end
-
-    local function freeFlag(node)
-        return node:GetAttribute("IsFree") == true or node:GetAttribute("Free") == true
-            or node:GetAttribute("RobuxCost") == 0 or node:GetAttribute("RobuxPrice") == 0
-            or node:GetAttribute("FreeTrainingBoost") == true
-    end
-
-    local paidMultipliers = {["x50"]=true, ["x1000"]=true, ["x10000"]=true}
-    local verifiedPriceLayouts = setmetatable({}, {__mode="k"})
 
     local function livePop(button)
         local card = button.Parent
@@ -2867,103 +2836,24 @@ do
         return times, disc
     end
 
-    local function hasVisiblePrice(card)
-        for _, child in ipairs(card:GetDescendants()) do
-            if not child:IsA("GuiObject") then continue end
-            local ancestor = child
-            while ancestor and ancestor ~= card and ancestor.Visible do ancestor = ancestor.Parent end
-            if ancestor ~= card then continue end
-            if paidMarker(child.Name) or compact(child.Name):find("cost",1,true) then return true end
-            if child:IsA("TextLabel") or child:IsA("TextButton") then
-                if paidMarker(child.Text) or child.Text:match("^%s*%d[%d,]*%s*$") then return true end
-            end
-            local robux = child:GetAttribute("RobuxCost") or child:GetAttribute("RobuxPrice")
-            if type(robux) == "number" and robux > 0 then return true end
-        end
-        return false
-    end
-
-    local function hasPaidExample(holder)
-        if not holder then return false end
-        if verifiedPriceLayouts[holder] then return true end
-        for _, card in ipairs(holder:GetChildren()) do
-            if card.Name ~= "Pop" or not card:IsA("Frame") then continue end
-            local control = card:FindFirstChild("Button")
-            local times = control and livePop(control)
-            if times and paidMultipliers[multiplier(times.Text)] and hasVisiblePrice(card) then
-                verifiedPriceLayouts[holder] = true
-                return true
-            end
-        end
-        return false
-    end
-
-    local function knownFreeColor(disc, label)
-        if disc.BackgroundTransparency >= 0.5 then return false end
-        local c = disc.BackgroundColor3
-        if label == "x5" then return c.R >= 0.45 and c.R > c.G * 1.4 and c.R > c.B * 1.3 end
-        return c.B >= 0.45 and c.B > c.R * 1.4 and c.G > c.R * 1.15
-    end
-
-    function STATE.freeTrainingBubble(button, playerGui)
-        if not button:IsA("GuiButton") or not button.Active or not button.Interactable or button.Modal then return nil end
-        local card = button.Parent and button.Parent:IsA("GuiObject") and button.Parent or button
-        -- Only the control itself or its own single-button card can establish that it is free.
-        local verifiedFree = freeFlag(button) or freeFlag(card)
-        local times, disc = livePop(button)
-        local node, training, bubble, screen = button, false, false, nil
+    function STATE.trainingBubbleLabel(button, playerGui)
+        local times = livePop(button)
+        if not times or not button.Active or not button.Interactable or button.Modal then return nil end
+        local node = button
+        local layer
         while node and node ~= playerGui do
-            local name = compact(node.Name)
-            if paidMarker(name) or not attributesAreSafe(node) then return nil, "purchase or price marker" end
             if node:IsA("GuiObject") and (not node.Visible or not node.Interactable) then return nil end
             if node:IsA("ScreenGui") or node:IsA("BillboardGui") or node:IsA("SurfaceGui") then
                 if not node.Enabled then return nil end
-                screen = node
+                layer = node
             end
-            local tagged = node:GetAttribute("TrainingBubble") == true or node:GetAttribute("FreeTrainingBoost") == true
-            training = training or name:find("training",1,true) ~= nil or tagged
-            bubble = bubble or name:find("bubble",1,true) ~= nil or name:find("boost",1,true) ~= nil or tagged
             node = node.Parent
         end
-        if node ~= playerGui or not screen or (not times and not (training and bubble)) then return nil, "training bubble container unknown" end
-        local label
-        local function visiblyInsideCard(object)
-            local parent = object
-            while parent and parent ~= card do
-                if parent:IsA("GuiObject") and not parent.Visible then return false end
-                parent = parent.Parent
-            end
-            return parent == card and card.Visible
-        end
-
-        local function inspectText(object)
-            if paidMarker(object.Name) or compact(object.Name):find("cost",1,true) or not attributesAreSafe(object) then return false end
-            if object:IsA("TextLabel") or object:IsA("TextButton") then
-                local value = multiplier(object.Text)
-                if value == "free" and visiblyInsideCard(object) and (object == button or object.Parent == card or object:IsDescendantOf(button)) then
-                    verifiedFree = true
-                elseif value ~= "" and value ~= "free" then
-                    if not freeMultipliers[value] or (label and label ~= value) then return false end
-                    label = value
-                end
-            end
-            return true
-        end
-        if not inspectText(button) then return nil, "paid or unfamiliar label" end
-        for _, child in ipairs(card:GetDescendants()) do
-            if child == button then continue end
-            if child:IsA("GuiButton") or not inspectText(child) then return nil, "another control or possible price on card" end
-            -- A separate image may be an unlabeled currency icon. Leave ambiguous cards alone.
-            if child:IsA("ImageLabel") and child.Image ~= "" then return nil, "unverified image on card" end
-        end
-        if verifiedFree then return label end
-        if times then
-            if not label or multiplier(times.Text) ~= label or hasVisiblePrice(card) then return nil, "priced or unfamiliar Pop card" end
-            if not knownFreeColor(disc,label) then return nil, "Pop color is ambiguous" end
-            if not hasPaidExample(card.Parent) then return nil, "waiting to verify the price display on a paid Pop" end
-            return label,nil,true
-        end
-        return nil, "no explicit free or zero Robux marker"
+        if not layer or node ~= playerGui then return nil end
+        local label, value = multiplier(times.Text)
+        if not label then return nil, "invalid multiplier" end
+        if ignored[value] then return nil, "ignored " .. label end
+        return label
     end
 
     local function trainingAtPad()
@@ -2988,7 +2878,7 @@ do
             while ancestor and ancestor ~= playerGui do
                 if ancestor:IsA("GuiButton") then
                     local times = livePop(ancestor)
-                    if times then return multiplier(times.Text) .. " " .. ancestor.Name end
+                    if times then return (multiplier(times.Text) or times.Text) .. " " .. ancestor.Name end
                 end
                 ancestor = ancestor.Parent
             end
@@ -3007,6 +2897,56 @@ do
         return "button center clear"
     end
 
+    local function connected(signal)
+        if not signal or not inspectListeners then return nil end
+        local ok, connections = pcall(inspectListeners, signal)
+        if not ok or type(connections) ~= "table" then return nil end
+        for _, connection in pairs(connections) do
+            local readable, enabled = pcall(function() return connection.Enabled end)
+            if not readable or enabled ~= false then return true end
+        end
+        return false
+    end
+
+    function STATE.triggerTrainingBubble(playerGui)
+        if not trainingAtPad() or dispatchBlocked then return false end
+        if not dispatchSignal then
+            bubbleStatus("Background activation is unavailable in this runner. No screen taps are sent.")
+            return false
+        end
+        for _, button in ipairs(playerGui:GetDescendants()) do
+            if not button:IsA("TextButton") or button.Name ~= "Button" then continue end
+            local label = STATE.trainingBubbleLabel(button,playerGui)
+            if not label then activated[button] = nil; continue end
+            if activated[button] == label then continue end
+
+            local event, activatedEvent = button.Activated, true
+            local listening = connected(event)
+            if listening == false then
+                event, activatedEvent = button.MouseButton1Click, false
+                if connected(event) ~= true then continue end
+            end
+            if not event then continue end
+            if not trainingAtPad() or STATE.trainingBubbleLabel(button,playerGui) ~= label then continue end
+            activated[button] = label
+            local ok, err
+            if activatedEvent then
+                ok, err = pcall(dispatchSignal,event,nil,0)
+            else
+                ok, err = pcall(dispatchSignal,event)
+            end
+            if not ok then
+                dispatchBlocked = true
+                bubbleStatus("Runner blocked background activation. No screen taps were sent.")
+                warn("[ZoneChop] Bubble signal: " .. tostring(err))
+                return false
+            end
+            bubbleStatus("Sent " .. label .. " to its button in the background.")
+            return true
+        end
+        return false
+    end
+
     local function logBubbleUI(playerGui)
         local visible = playerGui:GetDescendants()
         local plot = Zones.plotOf(player)
@@ -3020,12 +2960,12 @@ do
         for _, label in ipairs(visible) do
             if not (label:IsA("TextLabel") or label:IsA("TextButton")) or not label.Visible then continue end
             local value = multiplier(label.Text)
-            if not freeMultipliers[value] and value ~= "x50" and value ~= "x1000" and value ~= "x10000" then continue end
+            if not value then continue end
             local button = label
             while button and button ~= playerGui and not button:IsA("GuiButton") do button = button.Parent end
             local result, reason
-            if button and button ~= playerGui then result, reason = STATE.freeTrainingBubble(button, playerGui) end
-            local details = result and "verified free" or reason or "no clickable button identified"
+            if button and button ~= playerGui then result, reason = STATE.trainingBubbleLabel(button, playerGui) end
+            local details = result and "eligible by multiplier" or reason or "training Pop button not identified"
             if button and button ~= playerGui and livePop(button) then
                 details ..= " | " .. STATE.bubbleHitStatus(playerGui,button)
                 if not trainingAtPad() then details ..= " | training is not confirmed" end
@@ -3036,16 +2976,7 @@ do
             local path, node = {}, label
             for _=1,5 do
                 if not node or node == playerGui or node == plot then break end
-                local pricing = {}
-                for name, value in pairs(node:GetAttributes()) do
-                    local key = compact(name)
-                    if key:find("robux",1,true) or key:find("free",1,true) or key:find("price",1,true)
-                        or key:find("cost",1,true) or key:find("purchase",1,true) then
-                        table.insert(pricing,name .. "=" .. tostring(value):sub(1,24))
-                    end
-                end
-                table.sort(pricing)
-                table.insert(path,node.ClassName .. " " .. node.Name .. (#pricing > 0 and " [" .. table.concat(pricing,", ") .. "]" or ""))
+                table.insert(path,node.ClassName .. " " .. node.Name)
                 node = node.Parent
             end
             print("[ZoneChop] " .. value .. " | " .. details .. " | " .. table.concat(path," < "))
@@ -3068,11 +2999,7 @@ do
                     end
                 end
             end
-            if state.BubbleLogUntil then
-                bubbleStatus("Recording bubble checks. No taps will be sent.")
-            elseif state.TrainingBubbleStatus == "Recording bubble checks. No taps will be sent." then
-                bubbleStatus("Log complete. See the runner console. No taps were sent.")
-            end
+            if gui and trainingAtPad() then STATE.triggerTrainingBubble(gui) end
             task.wait(0.2)
         end
     end)
