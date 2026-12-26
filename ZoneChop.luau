@@ -708,7 +708,7 @@ local uiOk, uiError = pcall(function()
     hunterTab:CreateButton({name = "Scan This Server Again", callback = function() state.HunterScanStartedAt = os.clock();state.HunterScanPasses = 0;state.HunterZoneScans = {};state.HunterLocatedTarget = nil;state.HunterPickupAttempt = nil;state.HunterNextHopAt = 0 end})
     hunterConsole = hunterTab:CreateConsole({name = "Hunter Status", text = "Continuous hunter: FOUND / NONE OBSERVED / SCAN INCOMPLETE. Only Glitched, Divine, Nebula and Astral.", height = 160, follow = true, maxLines = 20})
     local puddlesTab = window:CreateTab({name = "Puddles event"})
-    toggles.Puddles = puddlesTab:CreateToggle({name = "Chop snowy trees only", description = "Pauses regular farming and fruit pickup until switched off. No rebuilds or reward claims. Targets snow-covered trees in reachable zones.", value = settings.Puddles, forgetState = true, callback = function(v) setSetting("Puddles", v) end})
+    toggles.Puddles = puddlesTab:CreateToggle({name = "Chop snowy trees only", description = "Pauses regular farming and fruit pickup until switched off. No rebuilds or reward claims. Checks the highest zone your Force allows first, then works down.", value = settings.Puddles, forgetState = true, callback = function(v) setSetting("Puddles", v) end})
     toggles.PuddlesFilters = puddlesTab:CreateToggle({name = "Apply zone mutation and Giant filters", description = "Off lets Puddles chop any snowy tree. Regular farming settings are unchanged.", value = settings.PuddlesFilters, forgetState = true, callback = function(v) setSetting("PuddlesFilters", v) end})
     puddlesConsole = puddlesTab:CreateConsole({name = "Snow collected", text = "Chop only mode is off", height = 100, follow = true, maxLines = 12})
     local snipeTab = window:CreateTab({name = "Market snipe"})
@@ -1830,7 +1830,7 @@ local function chopFruitTree(plot, tree, index)
     return true
 end
 
-local puddles = {Goal = 0, LastMessage = "", NextScan = 0, NextAction = 0, StreamIndex = #Trees.Zones, Retries = setmetatable({}, {__mode = "k"})}
+local puddles = {Goal = 0, LastMessage = "", NextScan = 0, NextAction = 0, Retries = setmetatable({}, {__mode = "k"})}
 do
     local shared = game.ReplicatedStorage:FindFirstChild("Shared")
     local module = shared and shared:FindFirstChild("Snowman")
@@ -1910,16 +1910,27 @@ function puddles.findTree()
     if not root or not humanoid then return nil end
     local zones = workspace:FindFirstChild("Lobby") and workspace.Lobby:FindFirstChild("TreeZones")
     if not zones then return nil end
-    local best, reason
-    local scanned = 0
-    for _, zone in ipairs(zones:GetChildren()) do
-        local index = tonumber(string.match(zone.Name, "^Zone(%d+)$"))
-        local folder = zone:FindFirstChild("Trees")
-        if index and folder and not STATE.zoneStrength(index) then
-            reason = reason or ("Zone " .. index .. " skipped | Insufficient or unknown Force")
-            continue
+    local reason
+    local scanned, eligible = 0, 0
+    for index = #Trees.Zones, 1, -1 do
+        if puddles.current().Kind ~= "Farm" or state.HunterTeleporting then return nil end
+        if not STATE.zoneStrength(index) then continue end
+        eligible += 1
+        local zone = zones:FindFirstChild("Zone" .. index)
+        local folder = zone and zone:FindFirstChild("Trees")
+        if workspace.StreamingEnabled and (not folder or not zone:FindFirstChild("Ground") or #folder:GetChildren() == 0) then
+            local point = zoneStreamPoint(index)
+            if point then
+                puddles.message("Checking Zone " .. index .. " for snow")
+                requestArea(point)
+                task.wait(0.1)
+                if puddles.current().Kind ~= "Farm" or state.HunterTeleporting then return nil end
+                zone = zones:FindFirstChild("Zone" .. index)
+                folder = zone and zone:FindFirstChild("Trees")
+            end
         end
-        if index and folder then
+        if folder and STATE.zoneStrength(index) then
+            local best
             for _, tree in ipairs(folder:GetChildren()) do
                 if not tree:IsA("Model") then continue end
                 scanned += 1
@@ -1933,10 +1944,12 @@ function puddles.findTree()
                     if not best or score < best.Score then best = {Tree = tree, Index = index, Id = tree:GetAttribute("TreeId"), Score = score, Reward = reward, Kind = kind} end
                 end
             end
+            if best then return best end
         end
     end
-    puddles.Scan = reason or ("Scanned " .. scanned .. " trees | No live snow trees found")
-    return best
+    puddles.Scan = eligible == 0 and "No zones available at current Force"
+        or reason or ("Scanned " .. scanned .. " trees | No live snow trees found")
+    return nil
 end
 
 function puddles.chop(plot, entry)
@@ -1996,15 +2009,6 @@ function puddles.step(plot)
         if os.clock() < puddles.NextScan then return false end
         local target = puddles.findTree()
         if target then return puddles.chop(plot, target) end
-        for _ = 1, #Trees.Zones do
-            local index = puddles.StreamIndex
-            puddles.StreamIndex = index <= 1 and #Trees.Zones or index - 1
-            if STATE.zoneStrength(index) then
-                local point = zoneStreamPoint(index)
-                if point then requestArea(point) end
-                break
-            end
-        end
         puddles.NextScan = os.clock() + 1
         puddles.message("Snow " .. plan.Snow .. " | " .. puddles.Scan)
         return false
