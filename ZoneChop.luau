@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.7"
+local REVISION = "ZoneChop 2.8"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -626,7 +626,7 @@ local uiOk, uiError = pcall(function()
             state.BubbleLogSeen = {}
             print("[ZoneChop] Collecting training bubble information for 15 seconds.")
         end})
-        state.TrainingBubbleConsole = train:CreateConsole({name = "Free training bubbles", text = "Checks for a verified free bubble while training.", height = 70})
+        state.TrainingBubbleConsole = train:CreateConsole({name = "Free training bubbles", text = "Diagnostics only. No automatic taps. Use the log button while training.", height = 70})
         state.TrainConsole = train:CreateConsole({name = "Training status", text = "Detects the Training sign and nearby stump automatically.", height = 88})
     end
     local fruitTab = window:CreateTab({name = "Fruit farm"})
@@ -2805,10 +2805,6 @@ end
 
 do
     local freeMultipliers = {["x1.5"]=true, ["x2.3"]=true, ["x1.6"]=true, ["x1.8"]=true, ["x1.9"]=true, ["x2"]=true, ["x2.1"]=true, ["x2.2"]=true, ["x2.4"]=true, ["x5"]=true}
-    local clicked = setmetatable({}, {__mode="k"})
-    local inputService = game:GetService("UserInputService")
-    local input
-    local failedInput = false
 
     local function bubbleStatus(message)
         STATE.report("TrainingBubbleStatus", state.TrainingBubbleConsole, message, true)
@@ -2856,7 +2852,6 @@ do
 
     local paidMultipliers = {["x50"]=true, ["x1000"]=true, ["x10000"]=true}
     local verifiedPriceLayouts = setmetatable({}, {__mode="k"})
-    local eligibleSince = setmetatable({}, {__mode="k"})
 
     local function livePop(button)
         local card = button.Parent
@@ -2982,23 +2977,34 @@ do
             and state.TrainPad and state.TrainPad:IsDescendantOf(workspace)
     end
 
-    local function clickPoint(playerGui, button)
+    -- Replay the old hit checks without sending input, so the log identifies a real blocker.
+    function STATE.bubbleHitStatus(playerGui, button)
         local size = button.AbsoluteSize
-        if size.X <= 1 or size.Y <= 1 then return nil end
+        if size.X <= 1 or size.Y <= 1 then return "button has no hittable size" end
         local point = button.AbsolutePosition + size * 0.5
-        point = Vector2.new(math.floor(point.X), math.floor(point.Y))
-        local hits = playerGui:GetGuiObjectsAtPosition(point.X, point.Y)
+        local hits = playerGui:GetGuiObjectsAtPosition(math.floor(point.X), math.floor(point.Y))
+        local function describe(control)
+            local ancestor = control
+            while ancestor and ancestor ~= playerGui do
+                if ancestor:IsA("GuiButton") then
+                    local times = livePop(ancestor)
+                    if times then return multiplier(times.Text) .. " " .. ancestor.Name end
+                end
+                ancestor = ancestor.Parent
+            end
+            return control.Name
+        end
         local top = hits[1]
-        if not top or (top ~= button and not top:IsDescendantOf(button)) or not table.find(hits,button) then return nil end
-        local overlap = false
+        if not top then return "no GUI at the button center" end
+        if not table.find(hits,button) or (top ~= button and not top:IsDescendantOf(button)) then
+            return "top control is " .. describe(top)
+        end
         for _, hit in ipairs(hits) do
             if hit ~= button and not hit:IsDescendantOf(button) and (hit:IsA("GuiButton") or hit.Active) then
-                overlap = true
-                break
+                return "overlaps " .. describe(hit)
             end
         end
-        if overlap then return nil end
-        return point
+        return "button center clear"
     end
 
     local function logBubbleUI(playerGui)
@@ -3020,6 +3026,10 @@ do
             local result, reason
             if button and button ~= playerGui then result, reason = STATE.freeTrainingBubble(button, playerGui) end
             local details = result and "verified free" or reason or "no clickable button identified"
+            if button and button ~= playerGui and livePop(button) then
+                details ..= " | " .. STATE.bubbleHitStatus(playerGui,button)
+                if not trainingAtPad() then details ..= " | training is not confirmed" end
+            end
             local key = value .. ":" .. label.Name .. ":" .. details
             if state.BubbleLogSeen[key] then continue end
             state.BubbleLogSeen[key] = true
@@ -3042,57 +3052,6 @@ do
         end
     end
 
-    function STATE.tryTrainingBubble(playerGui)
-        if failedInput or not trainingAtPad() then return false end
-        if inputService.MouseBehavior ~= Enum.MouseBehavior.Default or inputService:GetFocusedTextBox() then return false end
-        local verified = false
-        for _, button in ipairs(playerGui:GetDescendants()) do
-            local label, _, verifiedByLayout = STATE.freeTrainingBubble(button, playerGui)
-            if not label then eligibleSince[button] = nil; continue end
-            if verifiedByLayout then
-                local previous = eligibleSince[button]
-                if not previous or previous.label ~= label then
-                    eligibleSince[button] = {label=label, at=os.clock()}
-                    continue
-                end
-                if os.clock()-previous.at < 0.2 then continue end
-            end
-            verified = true
-            if clicked[button] then continue end
-            if not clickPoint(playerGui, button) then continue end
-            if not input then
-                local ok, candidate = pcall(function()
-                    local virtualInput = inputService:CreateVirtualInput()
-                    virtualInput.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
-                    return virtualInput
-                end)
-                if not ok or not candidate then
-                    failedInput = true
-                    bubbleStatus("Free bubble verified. Virtual mouse input unavailable in this client.")
-                    return false
-                end
-                input = candidate
-            end
-            if not trainingAtPad() or STATE.freeTrainingBubble(button, playerGui) ~= label then return false end
-            local point = clickPoint(playerGui, button)
-            if not point then return false end
-            clicked[button] = true
-            local ok = pcall(function()
-                input:SendMouseButton(point, Enum.UserInputType.MouseButton1, true, 0)
-                input:SendMouseButton(point, Enum.UserInputType.MouseButton1, false, 0)
-            end)
-            if not ok then
-                failedInput = true
-                bubbleStatus("Bubble input blocked by Roblox. Auto-click paused for this run.")
-                return false
-            end
-            bubbleStatus("Clicked verified free " .. label .. " bubble")
-            return true
-        end
-        if not verified then bubbleStatus("No verified free bubble. Use the log button to inspect visible bubbles.") end
-        return false
-    end
-
     task.spawn(function()
         while STATE.alive() do
             local gui = player:FindFirstChildOfClass("PlayerGui")
@@ -3109,14 +3068,10 @@ do
                     end
                 end
             end
-            if trainingAtPad() then
-                if gui then
-                    local ok = pcall(STATE.tryTrainingBubble,gui)
-                    if not ok then
-                        failedInput = true
-                        bubbleStatus("Bubble UI could not be verified. Auto-click paused for this run.")
-                    end
-                end
+            if state.BubbleLogUntil then
+                bubbleStatus("Recording bubble checks. No taps will be sent.")
+            elseif state.TrainingBubbleStatus == "Recording bubble checks. No taps will be sent." then
+                bubbleStatus("Log complete. See the runner console. No taps were sent.")
             end
             task.wait(0.2)
         end
