@@ -140,7 +140,7 @@ settings.ZoneGiantMin = {}
 settings.GlobalGiantMin = 1
 settings.AutoTrain = false
 settings.TrainGoal = 0
-settings.TrainSpot = {}
+
 local settingsPath = "ChopTreeMossEggSettings-" .. player.UserId .. ".json"
 if type(isfile) == "function" and isfile(settingsPath) then
     local ok, saved = pcall(function() return HttpService:JSONDecode(readfile(settingsPath)) end)
@@ -148,13 +148,7 @@ if type(isfile) == "function" and isfile(settingsPath) then
         for key, value in pairs(saved) do
             if type(value) == "boolean" and type(settings[key]) == "boolean" then settings[key] = value end
             if key == "TrainGoal" and wholePoints(value) then settings.TrainGoal = value end
-            if key == "TrainSpot" and type(value) == "table" and #value == 3 then
-                local valid = true
-                for i = 1, 3 do
-                    if type(value[i]) ~= "number" or not (math.abs(value[i]) < 1e6) then valid = false end
-                end
-                if valid then settings.TrainSpot = value end
-            end
+
             if key == "SnipeCaps" and type(value) == "table" then
                 for _, category in ipairs({"Nebula","Divine","Stack","Giant"}) do
                     if wholePoints(value[category]) then settings.SnipeCaps[category] = value[category] end
@@ -488,6 +482,7 @@ function STATE.trainMessage(text)
 end
 function STATE.resetTraining()
     state.TrainPoint, state.TrainStart, state.TrainLast, state.TrainScan = nil, nil, nil, nil
+    state.TrainPad, state.TrainRoot = nil, nil
 end
 
 local uiOk, uiError = pcall(function()
@@ -523,20 +518,7 @@ local uiOk, uiError = pcall(function()
                 local n = tonumber(text)
                 if wholePoints(n) then setSetting("TrainGoal", n) end
             end})
-        train:CreateButton({name = "Save my current training spot", callback = function()
-            local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-            if not root then STATE.trainMessage("Wait for your character to spawn");return end
-            local p = root.Position
-            setSetting("TrainSpot", {p.X,p.Y,p.Z})
-            STATE.resetTraining()
-            STATE.trainMessage("Saved your current position as the training spot")
-        end})
-        train:CreateButton({name = "Clear saved spot and detect automatically", callback = function()
-            setSetting("TrainSpot", {})
-            STATE.resetTraining()
-            STATE.trainMessage("Automatic pad detection selected")
-        end})
-        state.TrainConsole = train:CreateConsole({name = "Training status", text = #settings.TrainSpot == 3 and "Saved spot ready" or "If detection misses the pad, stand on it and save your spot.", height = 88})
+        state.TrainConsole = train:CreateConsole({name = "Training status", text = "Detects the Training sign and nearby stump automatically.", height = 88})
     end
     local fruitTab = window:CreateTab({name = "Fruit farm"})
     toggles.FruitFarm = fruitTab:CreateToggle({name = "Chop And Collect On Tree Reset", description = "Collects available drops at any Strength; chops when strong enough", value = settings.FruitFarm, forgetState = true, callback = function(v) setSetting("FruitFarm", v) end})
@@ -1002,24 +984,156 @@ local function walkTo(destination, stillNeeded)
 end
 
 do
-    local padNames = {trainingarea=true,trainingzone=true,trainzone=true,trainarea=true,trainpad=true,trainingpad=true,strengthtraining=true,training=true,train=true}
-    local function findPad(root)
-        if #settings.TrainSpot == 3 then return Vector3.new(table.unpack(settings.TrainSpot)) end
-        if os.clock() < (state.TrainScan or 0) then return nil end
-        state.TrainScan = os.clock() + 6
-        local best, nearest
-        local lobby = workspace:FindFirstChild("Lobby") or workspace
-        for _, pad in ipairs(lobby:GetDescendants()) do
-            if not pad:IsA("BasePart") or not pad.Anchored then continue end
-            local name = pad.Name:lower():gsub("[^a-z]", "")
-            local parent = pad.Parent and pad.Parent.Name:lower():gsub("[^a-z]", "")
-            if not padNames[name] and not (padNames[parent] and (name == "pad" or name == "floor" or name == "zone" or name == "hitbox" or name == "ground")) then continue end
-            if math.min(pad.Size.X,pad.Size.Z) < 2 then continue end
-            local p = pad.Position + Vector3.new(0, pad.CanCollide and pad.Size.Y/2 + 3 or math.max(0,3-pad.Size.Y/2), 0)
-            local distance = (root.Position-p).Magnitude
-            if not nearest or distance < nearest then best,nearest=p,distance end
+    local cooldown = setmetatable({}, {__mode="k"})
+    local function running() return active() and settings.AutoTrain and not state.HunterTeleporting end
+    local function trainingName(text)
+        local key = text:lower():gsub("<.->", ""):gsub("[^a-z]", "")
+        return key == "train" or key == "training" or key == "gym"
+            or key:find("training", 1, true) ~= nil
+            or key:match("^train[azp]") ~= nil or key == "trainfloor"
+            or key == "trainstrength" or key == "trainforce" or key == "traintogainstrength"
+            or key == "strengthzone" or key == "forcezone" or key == "workoutarea"
+    end
+
+    local function partScore(part)
+        if not part.Anchored or math.min(part.Size.X, part.Size.Z) < 2 then return end
+        local node, rank = part, 0
+        for depth = 0, 4 do
+            if not node or node == workspace then break end
+            if node:IsA("Tool") or (node:IsA("Model") and node:FindFirstChildOfClass("Humanoid")) then return end
+            if trainingName(node.Name) or node:GetAttribute("TrainingZone") == true then
+                rank = math.max(rank, 100 - depth * 12)
+            end
+            node = node.Parent
         end
-        return best
+        if rank == 0 then return end
+        local name = part.Name:lower()
+        if name:find("sign") or name:find("roof") or name:find("wall") then return end
+        if name:find("pad") or name:find("zone") or name:find("trigger") or name:find("hitbox") or name:find("floor") then rank += 25 end
+        if part.Size.Y <= 2 then rank += 10 end
+        return rank
+    end
+
+    local attempts = setmetatable({}, {__mode="k"})
+
+    local function stumpRadius(part)
+        local size = part.Size
+        local width, depth = size.X, size.Z
+        if part:IsA("Part") and part.Shape == Enum.PartType.Cylinder then
+            if math.abs(part.CFrame.RightVector.Y) < 0.8 then return end
+            width = size.Y
+        end
+        local radius = math.max(width, depth)/2
+        if radius < 1 or radius > 9 or math.min(width, depth) < radius * 1.25 then return end
+        local name = part.Name:lower()
+        if name:find("stump") or name:find("log") or name:find("trunk") then return radius end
+        local c = part.Color
+        if c and c.R > c.G * 1.15 and c.G > c.B * 1.15 and c.R > 0.3
+            and (size.Y >= 1.5 or part:IsA("MeshPart") or (part:IsA("Part") and part.Shape == Enum.PartType.Cylinder)) then
+            return radius
+        end
+    end
+
+    local function besideStump(stump, radius, root, height)
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = {root.Parent}
+        params.RespectCanCollide = true
+        local center = stump.Position
+        local from = root.Position - center
+        local angle = math.atan2(from.Z, from.X)
+        local offset = attempts[stump] or 0
+        for i = 0, 7 do
+            local a = angle + ((offset + i) % 8) * math.pi/4
+            local horizontal = Vector3.new(math.cos(a),0,math.sin(a)) * (radius + 1.9)
+            local hit = workspace:Raycast(center + horizontal + Vector3.new(0,6,0), Vector3.new(0,-22,0), params)
+            if hit and hit.Instance ~= stump and hit.Normal.Y > 0.8 and hit.Position.Y <= center.Y + 0.5 then
+                local target = hit.Position + Vector3.new(0,height,0)
+                local clear = true
+                for _, obstacle in ipairs(workspace:GetPartBoundsInBox(CFrame.new(target), Vector3.new(2.6,4,2.6))) do
+                    if obstacle.CanCollide and obstacle ~= hit.Instance and not obstacle:IsDescendantOf(root.Parent) then
+                        clear = false
+                        break
+                    end
+                end
+                if clear then return target end
+            end
+        end
+    end
+
+    local function locate(root, cooldown)
+        local best, score, bestRadius
+        local function consider(part, rank, radius)
+            if not rank or (cooldown[part] or 0) > os.clock() then return end
+            local value = rank - math.min(50, (root.Position - part.Position).Magnitude / 20)
+            if not score or value > score then best, score, bestRadius = part, value, radius end
+        end
+        local seen = {}
+        local function inspectSign(anchor)
+            if not anchor or seen[anchor] then return end
+            if anchor:IsA("Attachment") then anchor = anchor.Parent end
+            if not anchor or not anchor:IsA("BasePart") or not anchor.Anchored or not anchor:IsDescendantOf(workspace) then return end
+            seen[anchor] = true
+            for _, part in ipairs(workspace:GetPartBoundsInRadius(anchor.Position, 24)) do
+                if part == anchor or not part.Anchored then continue end
+                local delta = part.Position - anchor.Position
+                local distance = Vector3.new(delta.X,0,delta.Z).Magnitude
+                if distance > 24 or math.abs(delta.Y) > 14 then continue end
+                local radius = stumpRadius(part)
+                if radius and distance > 1.5 then
+                    consider(part, 210 - distance, radius)
+                elseif part.Size.Y <= 3 and math.min(part.Size.X,part.Size.Z) >= 3
+                    and math.max(part.Size.X,part.Size.Z) <= 60 and delta.Y <= 1 then
+                    consider(part, 85 - distance)
+                end
+            end
+        end
+        local function inspectText(obj)
+            if not (obj:IsA("TextLabel") or obj:IsA("TextButton")) or not trainingName(obj.Text) then return end
+            local gui = obj:FindFirstAncestorWhichIsA("BillboardGui") or obj:FindFirstAncestorWhichIsA("SurfaceGui")
+            if gui then inspectSign(gui.Adornee or gui.Parent) end
+        end
+        for i, obj in ipairs(workspace:GetDescendants()) do
+            if i % 1500 == 0 then task.wait(); if not running() then return end end
+            if obj:IsA("BasePart") then
+                local rank = partScore(obj)
+                if rank then
+                    local radius = stumpRadius(obj)
+                    consider(obj, rank + (radius and 40 or 0), radius)
+                end
+                if trainingName(obj.Name) and obj.Name:lower():find("sign") then inspectSign(obj) end
+            else
+                inspectText(obj)
+            end
+        end
+        local gui = player:FindFirstChildOfClass("PlayerGui")
+        if gui then for _, label in ipairs(gui:GetDescendants()) do inspectText(label) end end
+        return best, bestRadius
+    end
+
+    local function destination(pad, character, humanoid, root, radius)
+        local height = root.Size.Y/2 + humanoid.HipHeight
+        if humanoid.RigType == Enum.HumanoidRigType.R6 then height += 2 end
+        if radius then return besideStump(pad, radius, root, height) end
+        if pad.CanCollide then return pad.Position + Vector3.new(0, pad.Size.Y/2 + height, 0) end
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = {character, pad}
+        params.RespectCanCollide = true
+        local hit = workspace:Raycast(pad.Position + Vector3.new(0,1,0), Vector3.new(0,-pad.Size.Y-15,0), params)
+        return hit and hit.Position + Vector3.new(0,height,0) or pad.Position
+    end
+
+
+    local function retryPad()
+        local pad = state.TrainPad
+        if pad then
+            attempts[pad] = ((attempts[pad] or 0) + 3) % 8
+            cooldown[pad] = os.clock() + 4
+        end
+        state.TrainPad, state.TrainPoint, state.TrainLast = nil, nil, nil
+        state.TrainScan = os.clock() + 4
+        STATE.trainMessage("Trying a different training position")
     end
     function STATE.trainStep()
         local force = tonumber(player:GetAttribute("Force") or "")
@@ -1031,13 +1145,25 @@ do
             STATE.trainMessage("Target reached at " .. force .. " Force. Resuming farming.")
             return
         end
-        local _, humanoid, root = characterParts()
+        local character, humanoid, root = characterParts()
         if not root or not humanoid or humanoid.Health <= 0 then STATE.trainMessage("Waiting for character");return end
-        state.TrainPoint = state.TrainPoint or findPad(root)
+        if state.TrainRoot ~= root or (state.TrainPad and not state.TrainPad:IsDescendantOf(workspace)) then
+            state.TrainPoint, state.TrainPad, state.TrainLast, state.TrainScan = nil,nil,nil,nil
+            state.TrainRoot = root
+        end
+        if not state.TrainPoint then
+            if os.clock() < (state.TrainScan or 0) then return end
+            state.TrainScan = os.clock() + 4
+            local pad, radius = locate(root, cooldown)
+            if not running() or root.Parent ~= character then return end
+            if not pad then STATE.trainMessage("Searching for the Training sign or pad");return end
+            state.TrainPad = pad
+            state.TrainPoint = destination(pad, character, humanoid, root, radius)
+            if not state.TrainPoint then retryPad();return end
+        end
         local point = state.TrainPoint
-        if not point then STATE.trainMessage("Stand in the training area and select Save my current training spot.");return end
         local function needed()
-            return active() and settings.AutoTrain and state.TrainPoint == point and not state.HunterTeleporting
+            return running() and state.TrainPoint == point and root.Parent == character and state.TrainPad:IsDescendantOf(workspace)
                 and (settings.TrainGoal == 0 or (tonumber(player:GetAttribute("Force") or "") or 0) < settings.TrainGoal)
         end
         if not needed() then return end
@@ -1046,14 +1172,15 @@ do
             STATE.trainMessage("Walking to training area | Force " .. force)
             state.TrainLast = nil
             local dest = delta.Magnitude > 150 and root.Position + delta.Unit * 150 or point
-            if not walkSegment(dest,needed) and needed() then STATE.trainMessage("Path blocked. Retrying the training route.") end
+            if not walkSegment(dest,needed) and needed() then retryPad() end
             return
         end
         if delta.Magnitude > 1 then humanoid:MoveTo(point) end
         state.TrainStart = state.TrainStart or force
-        if state.TrainLast ~= force then state.TrainLast, state.TrainChange = force, os.clock() end
+        if not state.TrainLast or force > state.TrainLast then state.TrainChange = os.clock() end
+        state.TrainLast = force
         local label = "Force " .. force .. (settings.TrainGoal > 0 and " / " .. settings.TrainGoal or "") .. " | Gained " .. (force-state.TrainStart)
-        if os.clock() - state.TrainChange > 15 then label ..= " | No change. Check the pad or save a new spot." end
+        if os.clock() - state.TrainChange >= 25 then retryPad();return end
         STATE.trainMessage(label)
     end
 end
