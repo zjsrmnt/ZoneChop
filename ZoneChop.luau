@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.1"
+local REVISION = "ZoneChop 2.2"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -549,7 +549,6 @@ function STATE.resetTraining()
     state.TrainOnPad = false
     state.TrainPoint, state.TrainStart, state.TrainLast, state.TrainScan = nil, nil, nil, nil
     state.TrainPad, state.TrainRoot, state.TrainConfirmed = nil, nil, false
-    state.EmptySince=nil
 end
 
 -- Verify the exact Rayfield Gen2 1.3.2 build before executing external code.
@@ -616,9 +615,9 @@ local uiOk, uiError = pcall(function()
     console = cycleTab:CreateConsole({name = "Status", text = "Starting", height = 120, follow = true, maxLines = 35})
     do
         local train = window:CreateTab({name = "Auto Train"})
-        toggles.AutoTrain = train:CreateToggle({name = "Auto Train", description = "Chop first. When trees run out, reset once and train in your own base until a matching forest tree becomes available. Egg runs, pet sales and hunter hops pause. Market workers stay independent.", value = settings.AutoTrain, forgetState = true, callback = function(v)
+        toggles.AutoTrain = train:CreateToggle({name = "Auto Train", description = "Walk to your own training area whenever there is no ready target tree. Leave only to chop a ready target. Egg runs, pet sales and hunter hops pause. Market workers stay independent.", value = settings.AutoTrain, forgetState = true, callback = function(v)
             setSetting("AutoTrain", v)
-            state.TrainReadyRoot=nil
+            state.NextTrainCheck = nil
             STATE.resetTraining()
             STATE.trainMessage(v and "Checking for trees" or "Training off")
         end})
@@ -1333,7 +1332,7 @@ do
     function STATE.ownsBase(plot)
         return plot ~= nil and plot:GetAttribute("OwnerUserId") == player.UserId and Zones.plotOf(player) == plot
     end
-    function STATE.trainStep(plot, onlyIfOnPad)
+    function STATE.trainStep(plot)
         local force = tonumber(player:GetAttribute("Force") or "")
         if not force then STATE.trainMessage("Waiting for Force");return end
         local character, humanoid, root = characterParts()
@@ -1363,7 +1362,6 @@ do
         end
         if not needed() then return end
         local delta = point-root.Position
-        if onlyIfOnPad and delta.Magnitude > 1.5 then return end
         if delta.Magnitude > 4 then
             state.TrainOnPad = false
             STATE.trainMessage("Walking to training area | Force " .. force)
@@ -1376,7 +1374,7 @@ do
             local localPos = state.TrainPad.CFrame:PointToObjectSpace(root.Position)
             local extent = state.TrainPad.Size
             if math.abs(localPos.X)>extent.X/2 or math.abs(localPos.Z)>extent.Z/2 then
-                if not onlyIfOnPad then humanoid:MoveTo(point) end
+                humanoid:MoveTo(point)
                 state.TrainLast=nil
                 return
             end
@@ -1853,7 +1851,7 @@ task.spawn(function()
 end)
 
 local function effectiveFruitZones()
-    if settings.MutationHunter then
+    if settings.MutationHunter and not settings.AutoTrain then
         local all = {}
         for index in ipairs(Trees.Zones) do table.insert(all, index) end
         return all
@@ -1862,7 +1860,10 @@ local function effectiveFruitZones()
 end
 
 local function fruitAllowed(index)
-    return active() and not puddlesPriority() and Trees.Zones[index] ~= nil and (settings.MutationHunter or ((settings.FruitFarm or settings.FruitPriority) and table.find(settings.FruitZones, index) ~= nil))
+    if not active() or puddlesPriority() or not Trees.Zones[index] then return false end
+    if settings.MutationHunter and not settings.AutoTrain then return true end
+    return (settings.MutationHunter or settings.FruitFarm or settings.FruitPriority)
+        and table.find(settings.FruitZones, index) ~= nil
 end
 
 local function fruitTargetAllowed(target, index)
@@ -2441,7 +2442,6 @@ function STATE.cutTree(tree,index,axe,humanoid,root,needed,seconds)
     end
     if not swung or TreeModule:GetAttribute("CurtainClosed")==true then return "interrupted" end
     if tree:GetAttribute("TreeId")==id and tree:GetAttribute("Health")==0 then
-        state.TrainResetUsed=false
         return "cut",origin,id,seen
     end
     if not tree.Parent or tree:GetAttribute("TreeId")~=id or tree:GetAttribute("Health")==nil then
@@ -2552,7 +2552,8 @@ function puddles.treeAvailable(tree, index, id)
     if not kind then return false end
     if TreeModule:GetAttribute("CurtainClosed") == true then return false, "forest closed" end
     if not STATE.zoneStrength(index) then return false, "needs more strength" end
-    if settings.PuddlesFilters and not STATE.canChop(tree, index) then return false, "zone filter" end
+    if settings.AutoTrain and not table.find(settings.FruitZones,index) then return false end
+    if (settings.PuddlesFilters or settings.AutoTrain) and not STATE.canChop(tree, index) then return false, "zone filter" end
     if os.clock() < (puddles.Retries[tree] or 0) then return false, "retry pending" end
     return true, kind
 end
@@ -2570,7 +2571,7 @@ function puddles.findTree(loadedOnly)
     if not fruitAxe() then puddles.Scan="Waiting for axe";return nil end
     for index = #Trees.Zones, 1, -1 do
         if puddles.current().Kind ~= "Farm" or state.HunterTeleporting then return nil end
-        if not STATE.zoneStrength(index) then continue end
+        if not STATE.zoneStrength(index) or (settings.AutoTrain and not table.find(settings.FruitZones,index)) then continue end
         eligible += 1
         local zone = zones:FindFirstChild("Zone" .. index)
         local folder = zone and zone:FindFirstChild("Trees")
@@ -2589,7 +2590,12 @@ function puddles.findTree(loadedOnly)
                 if not ok then complete=false end
             end
         end
-        if not STATE.observedZone(zone) or not complete then puddles.Scan="Waiting for Zone "..index;return nil end
+        if not STATE.observedZone(zone) then
+            complete = false
+            if not loadedOnly then puddles.Scan="Waiting for Zone "..index;return nil end
+            -- A zone that is still streaming does not hold up training or a loaded target.
+            continue
+        end
         if folder and STATE.zoneStrength(index) then
             local best
             for _, tree in ipairs(folder:GetChildren()) do
@@ -2633,7 +2639,7 @@ function puddles.chop(plot, entry)
     puddles.message("Chopping snow tree in Zone "..index)
     local outcome=STATE.cutTree(tree,index,axe,humanoid,root,needed,30)
     local after=player:GetAttribute("Snow") or 0
-    if outcome=="unconfirmed" and after>before then state.TrainResetUsed=false; outcome="cut" end
+    if outcome=="unconfirmed" and after>before then outcome="cut" end
     state.PuddlesLastChop={Zone=index,TreeId=id,SnowBefore=before,SnowAfter=after,At=workspace:GetServerTimeNow(),Result=outcome}
     if outcome~="cut" then return retry(outcome) end
     return true
@@ -2663,6 +2669,17 @@ task.spawn(function()
     while STATE.alive() do
         local plan = puddles.current()
         state.PuddlesProgress = plan
+        if plan.Kind == "Farm" and settings.AutoTrain and workspace.StreamingEnabled and not state.PuddlesPhase then
+            local zones = table.clone(settings.FruitZones)
+            table.sort(zones, function(a,b) return a>b end)
+            for _,index in ipairs(zones) do
+                if not active() or not settings.AutoTrain or not puddlesPriority() or state.PuddlesPhase then break end
+                if STATE.zoneStrength(index) then
+                    local point = zoneStreamPoint(index)
+                    if point then requestArea(point) end
+                end
+            end
+        end
         if not state.PuddlesPhase then
             if plan.Kind == "Off" then puddles.message("Chop only mode is off")
             elseif plan.Kind == "Loading" then puddles.message("Waiting for event information")
@@ -2672,6 +2689,25 @@ task.spawn(function()
         task.wait(1)
     end
 end)
+
+local function readyFruitTarget(entries)
+    local _, human, root = characterParts()
+    if not human or human.Health <= 0 or not root then return nil end
+    local _, _, exit = STATE.gate()
+    if settings.AutoTrain and not exit then return nil end
+    local closesAt = TreeModule:GetAttribute("CurtainNextClose")
+    for _,candidate in ipairs(entries) do
+        if not targetAvailable(candidate) then continue end
+        if type(closesAt)=="number" and exit then
+            local position=candidate.Drop:GetPivot().Position
+            local travel=((position-root.Position).Magnitude+(exit-position).Magnitude)/math.max(8,human.WalkSpeed*0.5)
+            local chop=candidate.Kind=="Tree" and math.min(30,Trees.recommendedForce(candidate.Index)/math.max(1,tonumber(player:GetAttribute("Force")) or 0)*30) or 0
+            if closesAt-workspace:GetServerTimeNow()<travel+chop+12 then continue end
+        end
+        return candidate
+    end
+    return nil
+end
 
 local function farmFruitPass(plot, dropsOnly, initial)
     local previousTarget = initial
@@ -2684,21 +2720,8 @@ local function farmFruitPass(plot, dropsOnly, initial)
         local entries=previousTarget or availableFruitTargets(not dropsOnly,settings.MutationHunter,settings.AutoTrain and not dropsOnly)
         previousTarget=nil
         if #entries==0 then return true end
-        local entry
-        local closesAt=TreeModule:GetAttribute("CurtainNextClose")
-        local _,human,root=characterParts()
-        local _,_,exit=STATE.gate()
-        for _,candidate in ipairs(entries) do
-            if not targetAvailable(candidate) then continue end
-            if type(closesAt)=="number" and human and root and exit then
-                local position=candidate.Drop:GetPivot().Position
-                local travel=((position-root.Position).Magnitude+(exit-position).Magnitude)/math.max(8,human.WalkSpeed*0.5)
-                local chop=candidate.Kind=="Tree" and math.min(30,Trees.recommendedForce(candidate.Index)/math.max(1,tonumber(player:GetAttribute("Force")) or 0)*30) or 0
-                if closesAt-workspace:GetServerTimeNow()<travel+chop+12 then continue end
-            end
-            entry=candidate
-            break
-        end
+        local closesAt = TreeModule:GetAttribute("CurtainNextClose")
+        local entry = readyFruitTarget(entries)
         if not entry then
             state.FruitResetWait=closesAt and math.min(closesAt,workspace:GetServerTimeNow()+2)
             status("Waiting for a safe fruit trip")
@@ -2723,92 +2746,41 @@ function STATE.runFruit(plot,dropsOnly,entries)
     return completed
 end
 
--- A temporarily blocked scan must never be mistaken for a verified empty one.
-function STATE.farmTarget(loadedOnly)
-    if puddlesPriority() then
-        if puddles.current().Kind~="Farm" then return nil,nil,"Event not open" end
-        local target = puddles.findTree(loadedOnly)
-        if target then return target end
-        return nil,nil,if puddles.complete then nil else "Waiting for snowy zone data"
-    end
+-- Only a target ready for immediate dispatch can interrupt training.
+function STATE.farmTarget()
+    if TreeModule:GetAttribute("CurtainClosed") == true or not fruitAxe() then return nil end
+    if puddlesPriority() then return puddles.findTree(true) end
     if not (settings.FruitFarm or settings.FruitPriority or settings.MutationHunter) then return nil end
-    if TreeModule:GetAttribute("CurtainClosed")==true then
-        return nil,nil,"Waiting for forest to reopen"
-    end
-    local entries=availableFruitTargets(true,settings.MutationHunter,true)
-    if entries[1] then return entries[1],entries end
-    if settings.FruitFarm or settings.MutationHunter or settings.FruitPriority then
-        local indices=effectiveFruitZones()
-        local lobby=workspace:FindFirstChild("Lobby")
-        local zones=lobby and lobby:FindFirstChild("TreeZones")
-        for _,index in ipairs(indices) do
-            if not STATE.zoneStrength(index) then continue end
-            if not fruitAxe() then return nil,nil,"Waiting for axe" end
-            local zone=zones and zones:FindFirstChild("Zone"..index)
-            local info=state.FruitZoneLoads[index]
-            if not zone or (workspace.StreamingEnabled and (not info or not info.Loaded or os.clock()-info.At>45))
-                or not STATE.observedZone(zone) then return nil,nil,"Waiting for zone "..index end
-            for _,tree in ipairs(zone.Trees:GetChildren()) do
-                if (treeRetries[tree] or 0)>os.clock() and forestTrunk(tree) and fruitTargetAllowed(tree,index) and STATE.canChop(tree,index) and (tree:GetAttribute("Health") or 0)>0 then return nil,nil,"Waiting for a tree retry" end
-            end
-        end
-    end
-    return nil
+    if settings.MutationHunter and state.HunterGoalSecured then return nil end
+    if securedFruitCount() >= Config.InventoryMax.Fruits then return nil end
+    local entries = availableFruitTargets(true, settings.MutationHunter, true)
+    return readyFruitTarget(entries), entries
 end
 
 function STATE.trainingIdle(plot)
-    if not active() or not settings.AutoTrain or not STATE.ownsBase(plot)
-        or state.HunterTeleporting then return false end
+    if not active() or not settings.AutoTrain or not STATE.ownsBase(plot) or state.HunterTeleporting then return false end
     if os.clock() >= (state.NextTrainCheck or 0) then
-        local target,_,reason=STATE.farmTarget(true)
-        state.TrainBlocked=target~=nil or (reason~=nil and not state.TrainOnPad)
+        state.TrainBlocked = STATE.farmTarget() ~= nil
         state.NextTrainCheck = os.clock() + 0.25
     end
     return not state.TrainBlocked
 end
 
-function STATE.trainReady()
-    local character, humanoid, root = characterParts()
-    if state.TrainOldCharacter then
-        if not humanoid or humanoid.Health<=0 then state.SawTrainDeath=true end
-        if state.SawTrainDeath and character==state.TrainOldCharacter and humanoid and humanoid.Health>0 then
-            state.TrainOldCharacter=nil
-        elseif os.clock()-(state.ResetAt or os.clock())>=30 then
-            state.TrainOldCharacter=nil
-            setSetting("AutoTrain",false)
-            if state.Controls then state.Controls.AutoTrain:Set(false,true) end
-            STATE.trainMessage("Respawn not confirmed. Check your character and re-enable Auto Train to resume without another reset.")
-            return false
-        end
-    end
-    if not character or character == state.TrainOldCharacter or not character:IsDescendantOf(workspace)
-        or not humanoid or humanoid.Health <= 0 or not root or root.Parent ~= character
-        or root.Anchored or not tonumber(player:GetAttribute("Force") or "") then
-        state.TrainReadyRoot = nil
-        STATE.trainMessage("Waiting for a live character")
-        return false
-    end
-    if state.TrainReadyRoot ~= root then
-        state.TrainReadyRoot, state.TrainReadyAt = root, os.clock() + 1
-        STATE.trainMessage("Waiting for spawn to finish")
-        return false
-    end
-    if os.clock() < state.TrainReadyAt then return false end
-    state.TrainOldCharacter = nil
-    return true
-end
-
 function STATE.trainOrChop(plot)
-    if not STATE.ownsBase(plot) or state.HunterTeleporting or not STATE.trainReady() then return end
-    local target, entries, reason = STATE.farmTarget(false)
+    if not active() or not settings.AutoTrain or not STATE.ownsBase(plot) or state.HunterTeleporting then return end
+    local character, humanoid, root = characterParts()
+    if not character or not character:IsDescendantOf(workspace)
+        or not humanoid or humanoid.Health <= 0 or not root or root.Parent ~= character or root.Anchored then
+        STATE.trainMessage("Waiting for a live character")
+        return
+    end
+
+    local target, entries = STATE.farmTarget()
+    state.TrainBlocked = target ~= nil
+    state.NextTrainCheck = os.clock() + 0.25
     if target then
-        state.EmptySince = nil
-        if not puddlesPriority() and securedFruitCount() >= Config.InventoryMax.Fruits then
-            STATE.trainMessage("Forest trees available. Fruit bag full.")
-            return
-        end
         STATE.resetTraining()
-        STATE.trainMessage("Prioritizing Zone " .. target.Index)
+        STATE.trainMessage("Chopping target in Zone " .. target.Index)
         if puddlesPriority() then
             puddles.step(plot, target)
         else
@@ -2816,55 +2788,13 @@ function STATE.trainOrChop(plot)
         end
         return
     end
-    if reason and not state.TrainOnPad then
-        state.EmptySince = nil
-        STATE.trainMessage(reason)
-        return
-    end
-    state.NextTrainCheck,state.TrainBlocked=os.clock()+0.25,false
-    if not STATE.trainingIdle(plot) or not STATE.trainReady() then return end
-    local character, humanoid, root = characterParts()
-    if not state.TrainResetUsed and Zones.plotAt(root.Position) == plot then
-        STATE.trainStep(plot, true)
-        if state.TrainOnPad then
-            state.TrainResetUsed = true
-            return
-        end
-    end
-    if not state.TrainResetUsed then
-        if state.MarketBusy or state.SnipeBuying or next(snipeLedger.Pending) or state.SaleUncertain
-            or state.HatchOperationActive or state.Selling or player:GetAttribute("InventoryReady")~=true then
-            STATE.trainMessage("Waiting for inventory or an outstanding transaction")
-            return
-        end
-        if player:GetAttribute("CarriedGift")~=nil or player:GetAttribute("CarriedEgg")~=nil then
-            STATE.trainMessage("Deliver your carried gift or egg before training")
-            return
-        end
-        if not state.EmptySince then
-            state.EmptySince=os.clock()
-            STATE.trainMessage("Confirming there are no remaining targets")
-            return
-        end
-        if os.clock()-state.EmptySince<0.65 then return end
-        state.EmptySince=nil
-        state.ResetAt,state.SawTrainDeath=os.clock(),false
-        -- Latch before requesting death. Only a completed chop rearms this reset.
-        state.TrainResetUsed, state.TrainOldCharacter = true, character
-        state.TrainReadyRoot = nil
-        STATE.resetTraining()
-        STATE.trainMessage("No eligible trees. Resetting once before training")
-        humanoid.Health = 0
-        state.SawTrainDeath=humanoid.Health<=0
-        return
-    end
+
     if Zones.plotAt(root.Position) ~= plot then
-        state.TrainLast = nil
-        STATE.trainMessage("No eligible trees. Returning to your base.")
+        state.TrainOnPad, state.TrainLast = false, nil
+        STATE.trainMessage("No ready tree. Walking to your base.")
         if not enterPlot(plot, function() return STATE.trainingIdle(plot) end) then return end
     end
-    state.NextTrainCheck = 0
-    if STATE.trainingIdle(plot) then STATE.trainStep(plot) end
+    STATE.trainStep(plot)
 end
 
 local lastFruitReset
