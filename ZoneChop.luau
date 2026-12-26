@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.6"
+local REVISION = "ZoneChop 2.7"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -2854,11 +2854,68 @@ do
             or node:GetAttribute("FreeTrainingBoost") == true
     end
 
+    local paidMultipliers = {["x50"]=true, ["x1000"]=true, ["x10000"]=true}
+    local verifiedPriceLayouts = setmetatable({}, {__mode="k"})
+    local eligibleSince = setmetatable({}, {__mode="k"})
+
+    local function livePop(button)
+        local card = button.Parent
+        if button.Name ~= "Button" or not button:IsA("TextButton") or not card
+            or card.Name ~= "Pop" or not card:IsA("Frame") then return nil end
+        local body = button:FindFirstChild("Body")
+        local disc = body and body:FindFirstChild("Disc")
+        local times = disc and disc:FindFirstChild("Times")
+        if not body or not body:IsA("Frame") or not disc or not disc:IsA("Frame")
+            or not times or not times:IsA("TextLabel") or not (card.Visible and button.Visible and body.Visible and disc.Visible and times.Visible) then
+            return nil
+        end
+        return times, disc
+    end
+
+    local function hasVisiblePrice(card)
+        for _, child in ipairs(card:GetDescendants()) do
+            if not child:IsA("GuiObject") then continue end
+            local ancestor = child
+            while ancestor and ancestor ~= card and ancestor.Visible do ancestor = ancestor.Parent end
+            if ancestor ~= card then continue end
+            if paidMarker(child.Name) or compact(child.Name):find("cost",1,true) then return true end
+            if child:IsA("TextLabel") or child:IsA("TextButton") then
+                if paidMarker(child.Text) or child.Text:match("^%s*%d[%d,]*%s*$") then return true end
+            end
+            local robux = child:GetAttribute("RobuxCost") or child:GetAttribute("RobuxPrice")
+            if type(robux) == "number" and robux > 0 then return true end
+        end
+        return false
+    end
+
+    local function hasPaidExample(holder)
+        if not holder then return false end
+        if verifiedPriceLayouts[holder] then return true end
+        for _, card in ipairs(holder:GetChildren()) do
+            if card.Name ~= "Pop" or not card:IsA("Frame") then continue end
+            local control = card:FindFirstChild("Button")
+            local times = control and livePop(control)
+            if times and paidMultipliers[multiplier(times.Text)] and hasVisiblePrice(card) then
+                verifiedPriceLayouts[holder] = true
+                return true
+            end
+        end
+        return false
+    end
+
+    local function knownFreeColor(disc, label)
+        if disc.BackgroundTransparency >= 0.5 then return false end
+        local c = disc.BackgroundColor3
+        if label == "x5" then return c.R >= 0.45 and c.R > c.G * 1.4 and c.R > c.B * 1.3 end
+        return c.B >= 0.45 and c.B > c.R * 1.4 and c.G > c.R * 1.15
+    end
+
     function STATE.freeTrainingBubble(button, playerGui)
         if not button:IsA("GuiButton") or not button.Active or not button.Interactable or button.Modal then return nil end
         local card = button.Parent and button.Parent:IsA("GuiObject") and button.Parent or button
         -- Only the control itself or its own single-button card can establish that it is free.
         local verifiedFree = freeFlag(button) or freeFlag(card)
+        local times, disc = livePop(button)
         local node, training, bubble, screen = button, false, false, nil
         while node and node ~= playerGui do
             local name = compact(node.Name)
@@ -2873,7 +2930,7 @@ do
             bubble = bubble or name:find("bubble",1,true) ~= nil or name:find("boost",1,true) ~= nil or tagged
             node = node.Parent
         end
-        if node ~= playerGui or not (training and bubble and screen) then return nil, "training bubble container unknown" end
+        if node ~= playerGui or not screen or (not times and not (training and bubble)) then return nil, "training bubble container unknown" end
         local label
         local function visiblyInsideCard(object)
             local parent = object
@@ -2885,7 +2942,7 @@ do
         end
 
         local function inspectText(object)
-            if paidMarker(object.Name) or not attributesAreSafe(object) then return false end
+            if paidMarker(object.Name) or compact(object.Name):find("cost",1,true) or not attributesAreSafe(object) then return false end
             if object:IsA("TextLabel") or object:IsA("TextButton") then
                 local value = multiplier(object.Text)
                 if value == "free" and visiblyInsideCard(object) and (object == button or object.Parent == card or object:IsDescendantOf(button)) then
@@ -2904,8 +2961,14 @@ do
             -- A separate image may be an unlabeled currency icon. Leave ambiguous cards alone.
             if child:IsA("ImageLabel") and child.Image ~= "" then return nil, "unverified image on card" end
         end
-        if not verifiedFree then return nil, "no explicit free or zero Robux marker" end
-        return label
+        if verifiedFree then return label end
+        if times then
+            if not label or multiplier(times.Text) ~= label or hasVisiblePrice(card) then return nil, "priced or unfamiliar Pop card" end
+            if not knownFreeColor(disc,label) then return nil, "Pop color is ambiguous" end
+            if not hasPaidExample(card.Parent) then return nil, "waiting to verify the price display on a paid Pop" end
+            return label,nil,true
+        end
+        return nil, "no explicit free or zero Robux marker"
     end
 
     local function trainingAtPad()
@@ -2984,8 +3047,16 @@ do
         if inputService.MouseBehavior ~= Enum.MouseBehavior.Default or inputService:GetFocusedTextBox() then return false end
         local verified = false
         for _, button in ipairs(playerGui:GetDescendants()) do
-            local label = STATE.freeTrainingBubble(button, playerGui)
-            if not label then continue end
+            local label, _, verifiedByLayout = STATE.freeTrainingBubble(button, playerGui)
+            if not label then eligibleSince[button] = nil; continue end
+            if verifiedByLayout then
+                local previous = eligibleSince[button]
+                if not previous or previous.label ~= label then
+                    eligibleSince[button] = {label=label, at=os.clock()}
+                    continue
+                end
+                if os.clock()-previous.at < 0.2 then continue end
+            end
             verified = true
             if clicked[button] then continue end
             if not clickPoint(playerGui, button) then continue end
@@ -3002,7 +3073,7 @@ do
                 end
                 input = candidate
             end
-            if not trainingAtPad() or not STATE.freeTrainingBubble(button, playerGui) then return false end
+            if not trainingAtPad() or STATE.freeTrainingBubble(button, playerGui) ~= label then return false end
             local point = clickPoint(playerGui, button)
             if not point then return false end
             clicked[button] = true
