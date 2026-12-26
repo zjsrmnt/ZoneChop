@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.18"
+local REVISION = "ZoneChop 2.19"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -469,6 +469,10 @@ local snipeConsole
 local snipeIndicator
 state.SnipeChecks = 0
 state.SnipePhase = "Off"
+local configuredReadEvery = tonumber(MarketConfig.ReadEvery)
+local readFloor = math.max(2,configuredReadEvery and configuredReadEvery < math.huge and configuredReadEvery or 2)
+state.SnipeReadDelay = readFloor + 0.5
+local cleanMarketReads = 0
 function STATE.report(key, panel, text, replace)
     if state[key] == text then return end
     state[key] = text
@@ -479,9 +483,10 @@ local function snipeStatus(message, phase)
     if state.SnipeDryRun and phase == "Error" then state.SnipeTestError = message end
     state.SnipePhase = phase or state.SnipePhase
     local time = state.SnipeLastCheck and os.date("!%H:%M:%S",state.SnipeLastCheck) .. " UTC" or "never"
-    local indicator = string.format("%s | Checks %d | Last %s\n%s",state.SnipePhase,state.SnipeChecks,time,message)
+    local fruit = state.SnipeCurrentFruit or "—"
+    local indicator = string.format("%s | %s | Delay %.2f s\nChecks %d | Last %s\n%s",state.SnipePhase,fruit,state.SnipeReadDelay,state.SnipeChecks,time,message)
     STATE.report("SnipeIndicator",snipeIndicator,indicator,true)
-    local text = string.format("[%s] %s | %s | Spent %s P | Pending %s P | Bought %s",time,state.SnipePhase,message,
+    local text = string.format("[%s] %s | %s | %.2f s | %s | Spent %s P | Pending %s P | Bought %s",time,state.SnipePhase,fruit,state.SnipeReadDelay,message,
         tostring(snipeLedger.Spent), tostring(snipeReserved()), tostring(snipeLedger.Bought))
     STATE.report("SnipeStatusLine",snipeConsole,text)
 end
@@ -547,7 +552,6 @@ local function marketCall(action, ...)
     while not done and STATE.alive() and os.clock() < deadline do task.wait(0.05) end
     marketBusy, state.MarketBusy = false,false
     marketNextCall = os.clock()+0.3
-    if readAction then marketNextRead = os.clock()+math.max(2,tonumber(MarketConfig.ReadEvery) or 2) end
     if not done then pcall(task.cancel,job) end
     if not done or not ok or type(answer) ~= "table" then
         if action == "sell" then
@@ -556,7 +560,26 @@ local function marketCall(action, ...)
         end
         local reason = not done and "market request timed out after 15 seconds"
             or (not ok and tostring(answer)) or "unexpected response type " .. type(answer)
-        return {ok=false,code="Uncertain",reason=reason}
+        answer = {ok=false,code="Uncertain",reason=reason}
+    end
+    if readAction then
+        local payload = action == "groups" and "groups" or "entries"
+        if answer.ok and type(answer[payload]) == "table" then
+            cleanMarketReads += 1
+            if cleanMarketReads == 3 then
+                state.SnipeReadDelay = math.max(readFloor,state.SnipeReadDelay - 0.25)
+                cleanMarketReads = 0
+            end
+        else
+            cleanMarketReads = 0
+            local retryAfter = tonumber(answer.retryAfter or answer.RetryAfter or answer.retryAfterSeconds)
+            if not retryAfter or retryAfter ~= retryAfter or retryAfter == math.huge then retryAfter = 0 end
+            state.SnipeReadDelay = math.max(retryAfter, math.min(math.max(state.SnipeReadDelay,30,readFloor*4),state.SnipeReadDelay*1.5 + 0.5))
+            local reason = answer.ok and (payload .. " payload missing") or marketReason(answer)
+            snipeStatus(string.format("%s rejected or incomplete | %s | cooling down %.2f s",action,reason,state.SnipeReadDelay),"Backoff")
+            marketNextCall = math.max(marketNextCall,os.clock()+state.SnipeReadDelay)
+        end
+        marketNextRead = os.clock()+state.SnipeReadDelay
     end
     return answer
 end
@@ -964,7 +987,7 @@ local uiOk, uiError = pcall(function()
 state.SnipeMutationControl = snipeTab:CreateDropdown({name = "Mutations To Buy (Includes Stacks)", options = snipeMutationOptions, multiSelect = true, value = table.clone(settings.SnipeMutations), forgetState = true,
         callback = function(names) local selected = {};for _, name in ipairs(names) do if table.find(snipeMutationOptions, name) then table.insert(selected, name) end end;setSetting("SnipeMutations", selected) end})
     toggles.SnipeGiant1000 = snipeTab:CreateToggle({name = "Also Buy Giant 1000%+ Fruit", description = "Any 1000% Giant fruit qualifies, including Normal and extra mutations; uses the Giant price limit", value = settings.SnipeGiant1000, forgetState = true, callback = function(v) setSetting("SnipeGiant1000", v) end})
-    state.SnipeFruitControl = snipeTab:CreateDropdown({name = "Fruit Types To Scan (Fewer = Faster Cycle)", options = fruitNames, multiSelect = true, value = table.clone(settings.SnipeFruits), forgetState = true,
+    state.SnipeFruitControl = snipeTab:CreateDropdown({name = "Fruit Types To Buy", description = "Scanning always rotates through every fruit. Only selected fruits can be bought.", options = fruitNames, multiSelect = true, value = table.clone(settings.SnipeFruits), forgetState = true,
         callback = function(names) local selected = {};for _, name in ipairs(names) do if validFruitNames[name] then table.insert(selected, name) end end;setSetting("SnipeFruits", selected) end})
     snipeTab:CreateButton({name = "Test Market Snipe (No Purchases)", callback = function()
         if state.SnipeBuying then
@@ -987,7 +1010,7 @@ state.SnipeMutationControl = snipeTab:CreateDropdown({name = "Mutations To Buy (
         snipeLedger.Spent += snipeReserved();table.clear(snipeLedger.Pending)
         if saveSnipeLedger() then snipeStatus("Pending amounts recorded") else snipeStatus(snipeLedgerError) end
     end})
-    snipeIndicator = snipeTab:CreateConsole({name = "Live Snipe Status", text = "Off | Checks 0 | Last never", height = 78})
+    snipeIndicator = snipeTab:CreateConsole({name = "Live Snipe Status", text = "Off | Checks 0 | Last never", height = 98})
     snipeConsole = snipeTab:CreateConsole({name = "Snipe Activity Log", text = "The lowest configured cap applies. Listings without an applicable cap are skipped.", height = 180, follow = true, maxLines = 60})
     local salesTab = window:CreateTab({name = "Pet sales"})
     toggles.Sell = salesTab:CreateToggle({name = "Sell Non-Bunnies When Bag Full", description = "Waits for the 100-pet bag limit; keeps locked and placed pets", value = settings.Sell, forgetState = true, callback = function(v) setSetting("Sell", v) end})
@@ -1747,15 +1770,13 @@ task.spawn(function()
     hostSetthreadidentity(8)
     local index = 0
     local previewRemaining = 0
-    local previewFruits = {}
     local nextScan = 0
     while STATE.alive() do
         for id,expiry in pairs(snipeSeen) do if expiry <= os.clock() then snipeSeen[id]=nil end end
         if state.SnipePreviewRequested then
             state.SnipePreviewRequested = false
-            previewFruits = table.clone(settings.SnipeFruits)
-            previewRemaining = #previewFruits
-            if #previewFruits==0 or (#settings.SnipeMutations==0 and not settings.SnipeGiant1000) then
+            previewRemaining = #fruitNames
+            if #fruitNames==0 or (#settings.SnipeMutations==0 and not settings.SnipeGiant1000) then
                 previewRemaining=0
                 state.SnipeDryRun = false
                 snipeStatus("Choose fruit and at least one mutation or Giant.","Test Cancelled")
@@ -1765,26 +1786,26 @@ task.spawn(function()
             index = 0
         end
         local preview = previewRemaining > 0
-        if (active() and settings.SnipeEnabled or preview) and not state.HunterTeleporting and os.clock() >= nextScan then
-            nextScan = os.clock() + math.max(2, tonumber(MarketConfig.ReadEvery) or 2)
+        if (active() and settings.SnipeEnabled or preview) and not state.HunterTeleporting and os.clock() >= math.max(nextScan,marketNextRead) then
+            nextScan = os.clock() + 0.25
             local ok, err = pcall(function()
                 if not preview and (snipeLedgerError or next(snipeLedger.Pending)) then
                     snipeStatus(snipeLedgerError or "Uncertain purchase reserved; check history and resolve with buyer off");return
                 end
-                local selected = preview and previewFruits or settings.SnipeFruits
+                local selected = fruitNames
                 if #selected == 0 or (#settings.SnipeMutations == 0 and not settings.SnipeGiant1000) then previewRemaining=0; snipeStatus("Choose fruit types and mutations or Giant 1000%+","Setup Required");return end
                 index = index % #selected + 1
                 local scanLabel = selected[index]
+                state.SnipeCurrentFruit = scanLabel
                 if preview then previewRemaining -= 1 end
                 state.SnipeChecks += 1
                 state.SnipeLastCheck = os.time()
                 snipeStatus(string.format("#%d %s (%d/%d)",state.SnipeChecks,scanLabel,index,#selected),preview and "Dry Run" or "Scanning")
                 local answer = marketCall("groups","Fruit","Points",scanLabel,true)
                 if type(answer) ~= "table" or not answer.ok or type(answer.groups) ~= "table" then
-                    local code = type(answer) == "table" and tostring(answer.code) or "No reply"
                     local reason = type(answer) == "table" and answer.ok and "groups payload missing" or marketReason(answer)
                     snipeStatus("Could not read " .. scanLabel .. " | " .. reason,"Error")
-                    nextScan = os.clock() + (code == "Later" and 4 or 2);return
+                    return
                 end
                 local matches = {}
                 for _, group in pairs(answer.groups) do
@@ -1805,7 +1826,8 @@ task.spawn(function()
                     local fruit = group.Name
                     local label = string.format("%s%s %s",snipeGiant(group.Giant) and ("Giant " .. group.Giant .. "% ") or "",tostring(group.Mutation or "Normal"),fruit)
                     local cap = STATE.snipeCap(group.Mutation, group.Giant)
-                    local reason = group.Count <= group.Mine and "only your listings" or (not cap and "no applicable cap")
+                    local reason = not table.find(settings.SnipeFruits,fruit) and "fruit is unchecked"
+                        or (group.Count <= group.Mine and "only your listings") or (not cap and "no applicable cap")
                         or (group.Lowest > (cap or -1) and ("over cap of " .. tostring(cap) .. " P"))
                     if reason then
                         snipeStatus(label .. " | " .. group.Lowest .. " P | skipped: " .. reason,preview and "Dry Run" or "Skipped")
