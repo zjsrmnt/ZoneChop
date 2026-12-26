@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.9"
+local REVISION = "ZoneChop 2.10"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -2857,7 +2857,7 @@ do
     end
 
     local function trainingAtPad()
-        if not active() or not settings.AutoTrain or not state.TrainOnPad or not state.TrainConfirmed
+        if not active() or not settings.AutoTrain or not state.TrainOnPad
             or state.TrainBlocked or state.FruitPhase or state.PuddlesPhase or state.HunterTeleporting then return false end
         local _, humanoid, root = characterParts()
         local plot = state.TrainPlot
@@ -2968,7 +2968,7 @@ do
             local details = result and "eligible by multiplier" or reason or "training Pop button not identified"
             if button and button ~= playerGui and livePop(button) then
                 details ..= " | " .. STATE.bubbleHitStatus(playerGui,button)
-                if not trainingAtPad() then details ..= " | training is not confirmed" end
+                if not trainingAtPad() then details ..= " | outside active training" end
             end
             local key = value .. ":" .. label.Name .. ":" .. details
             if state.BubbleLogSeen[key] then continue end
@@ -2999,10 +2999,21 @@ do
                     end
                 end
             end
-            if gui and trainingAtPad() then STATE.triggerTrainingBubble(gui) end
             task.wait(0.2)
         end
     end)
+
+    -- Training bubble activation runs independently of the optional logging window.
+    local function trainingBubbleLoop()
+        while STATE.alive() do
+            if trainingAtPad() then
+                local gui = player:FindFirstChildOfClass("PlayerGui")
+                if gui then STATE.triggerTrainingBubble(gui) end
+            end
+            task.wait(0.2)
+        end
+    end
+    task.spawn(trainingBubbleLoop)
 end
 
 
