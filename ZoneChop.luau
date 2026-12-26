@@ -135,6 +135,7 @@ settings.SnipeMutations = table.clone(snipeMutationOptions)
 settings.SnipeFruits = table.clone(fruitNames)
 settings.ZoneChop = {}
 settings.ZoneGiantMin = {}
+settings.GlobalGiantMin = 1
 local settingsPath = "ChopTreeMossEggSettings-" .. player.UserId .. ".json"
 if type(isfile) == "function" and isfile(settingsPath) then
     local ok, saved = pcall(function() return HttpService:JSONDecode(readfile(settingsPath)) end)
@@ -149,10 +150,11 @@ if type(isfile) == "function" and isfile(settingsPath) then
                         and not table.find(settings[key], name) then table.insert(settings[key], name) end
                 end
             end
+            if key == "GlobalGiantMin" and wholePoints(value) and value >= 1 then settings.GlobalGiantMin = value end
             if key == "ZoneGiantMin" and type(value) == "table" then
                 for i in ipairs(Trees.Zones) do
                     local k = "zone" .. i
-                    if wholePoints(value[k]) and value[k] >= 1 then settings.ZoneGiantMin[k] = value[k] end
+                    if wholePoints(value[k]) and value[k] >= 1 and (saved.GlobalGiantMin ~= nil or value[k] > 1) then settings.ZoneGiantMin[k] = value[k] end
                 end
             end
             if key == "ZoneChop" and type(value) == "table" then
@@ -200,7 +202,7 @@ do
         if not names or names.none or not next(names) then return false end
         local size = tonumber(tree:GetAttribute("Giant") or 0) or 0
         if size > 0 then
-            return (names.all or names.giant) == true and size >= (settings.ZoneGiantMin["zone" .. index] or 1)
+            return (names.all or names.giant) == true and size >= (settings.ZoneGiantMin["zone" .. index] or settings.GlobalGiantMin)
         end
         if names.all then return true end
         local mutation = tree:GetAttribute("Mutation")
@@ -506,7 +508,19 @@ local uiOk, uiError = pcall(function()
             for part in saved:gmatch("[^,]+") do add(part) end
         end
         table.sort(options)
-        local sizeTab = window:CreateTab({name = "Giant size"})
+        local function validSize(text)
+            local n = tonumber(text)
+            return wholePoints(n) and n >= 1, "Enter a whole percentage of 1 or more"
+        end
+        local globalBox = tab:CreateInput({
+            name = "Global Giant minimum (%)",
+            description = "Applies to all zones with Giant checked unless a zone has its own minimum.",
+            numeric = true, min = 1, value = tostring(settings.GlobalGiantMin), forgetState = true,
+            validate = validSize, callback = function(text)
+                if initializing or not validSize(text) then return end
+                setSetting("GlobalGiantMin", tonumber(text))
+                state.FruitRunRequested = true
+            end})
         local sizeBoxes, copiedMin = {}, nil
         local controls, copied, source, summary = {}, nil, nil, nil
         local function note(text)
@@ -525,7 +539,7 @@ local uiOk, uiError = pcall(function()
             source = zoneByLabel[from.value[1]]
             if not source or not controls[source] then copied = nil; note("Choose a source"); return end
             copied = table.clone(controls[source].value)
-            copiedMin = settings.ZoneGiantMin["zone" .. source] or 1
+            copiedMin = settings.ZoneGiantMin["zone" .. source]
             note(string.format("Z%02d  ·  %d checked", source, #copied))
         end
         local function pasteZones()
@@ -536,7 +550,7 @@ local uiOk, uiError = pcall(function()
                 if index and index ~= source then
                     controls[index]:Set(table.clone(copied), true)
                     settings.ZoneGiantMin["zone" .. index] = copiedMin
-                    sizeBoxes[index]:Set(tostring(copiedMin), true)
+                    sizeBoxes[index]:Set(copiedMin and tostring(copiedMin) or "", true)
                     STATE.setChopFilter(index, #copied == #options and "All" or #copied == 0 and "None" or table.concat(copied, ","))
                     count += 1
                 end
@@ -592,18 +606,17 @@ local uiOk, uiError = pcall(function()
                 end})
             controls[index] = dropdown
             local key = "zone" .. index
-            sizeBoxes[index] = sizeTab:CreateInput({
-                name = labelByZone[index] .. "  -  Minimum (%)",
-                description = "Enter 1000 for 1000% or larger. Enable Giant in Chop per zone.",
-                numeric = true, min = 1, value = tostring(settings.ZoneGiantMin[key] or 1), forgetState = true,
+            sizeBoxes[index] = tab:CreateInput({
+                name = string.format("Zone %02d Giant override (%%)", index),
+                description = "Clear to use the global minimum.",
+                placeholder = "Global", value = settings.ZoneGiantMin[key] and tostring(settings.ZoneGiantMin[key]) or "", forgetState = true,
                 validate = function(text)
-                    local n = tonumber(text)
-                    return wholePoints(n) and n >= 1, "Enter a whole percentage of 1 or more"
+                    if text:match("^%s*$") then return true end
+                    return validSize(text)
                 end,
                 callback = function(text)
-                    local n = tonumber(text)
-                    if initializing or not wholePoints(n) or n < 1 then return end
-                    settings.ZoneGiantMin[key] = n
+                    if initializing or (not text:match("^%s*$") and not validSize(text)) then return end
+                    settings.ZoneGiantMin[key] = tonumber(text)
                     saveSettings()
                     state.FruitRunRequested = true
                 end})
