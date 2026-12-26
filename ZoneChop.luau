@@ -132,6 +132,7 @@ end
 settings.SnipeEnabled = false
 settings.SnipeGiant1000 = true
 settings.SnipeMaxPrice = 1000
+settings.SnipeCaps = {}
 settings.SnipeMutations = table.clone(snipeMutationOptions)
 settings.SnipeFruits = table.clone(fruitNames)
 settings.ZoneChop = {}
@@ -143,6 +144,11 @@ if type(isfile) == "function" and isfile(settingsPath) then
     if ok and type(saved) == "table" then
         for key, value in pairs(saved) do
             if type(value) == "boolean" and type(settings[key]) == "boolean" then settings[key] = value end
+            if key == "SnipeCaps" and type(value) == "table" then
+                for _, category in ipairs({"Nebula","Divine","Stack","Giant"}) do
+                    if wholePoints(value[category]) then settings.SnipeCaps[category] = value[category] end
+                end
+            end
             if key == "SnipeMaxPrice" and wholePoints(value) then settings[key] = value end
             if (key == "SnipeMutations" or key == "SnipeFruits") and type(value) == "table" then
                 settings[key] = {}
@@ -367,13 +373,27 @@ end
 local function snipeGiant(giant)
     return type(giant) == "number" and giant == giant and giant < math.huge and giant >= 1000
 end
-local function snipeMatches(mutation, giant)
-    if settings.SnipeGiant1000 and snipeGiant(giant) then return true end
-    if type(mutation) ~= "string" then return false end
-    for _, name in ipairs(Config.mutationParts(mutation)) do
-        if table.find(settings.SnipeMutations, name) then return true end
+function STATE.snipeCap(mutation, giant)
+    local caps, default = settings.SnipeCaps, settings.SnipeMaxPrice
+    local limit, nebula, divine
+    if settings.SnipeGiant1000 and snipeGiant(giant) then limit = caps.Giant or default end
+    if type(mutation) == "string" then
+        for _, name in ipairs(Config.mutationParts(mutation)) do
+            if not table.find(settings.SnipeMutations, name) then continue end
+            if name == "Nebula" then nebula = true
+            elseif name == "Divine" then divine = true
+            else limit = math.min(limit or math.huge, default) end
+        end
     end
-    return false
+    if nebula and divine and caps.Stack ~= nil then
+        return math.min(limit or math.huge, caps.Stack)
+    end
+    if nebula then limit = math.min(limit or math.huge, caps.Nebula or default) end
+    if divine then limit = math.min(limit or math.huge, caps.Divine or default) end
+    return limit
+end
+local function snipeMatches(mutation, giant)
+    return STATE.snipeCap(mutation, giant) ~= nil
 end
 local function snipeProtected(tool)
     if snipeLedger.Protected["Giant1000"] and snipeGiant(tool:GetAttribute("Giant")) then return true end
@@ -387,13 +407,13 @@ state.SnipeBuying = false
 state.SnipePurchaseMutation = ""
 state.SnipePurchaseGiant = 0
 state.SnipePurchaseFruit = ""
-state.SnipeStatus = "Off; maximum 1000 P per fruit listing"
+state.SnipeStatus = "Off"
 state.SnipePreviewRequested = false
 local snipeConsole
 local lastSnipeStatus
 local function snipeStatus(message)
     state.SnipeStatus = message
-    local text = string.format("%s | Max %s P/item | Total spent %s P | Pending %s P | Bought %s", message,
+    local text = string.format("%s | Default %s P/item | Total spent %s P | Pending %s P | Bought %s", message,
         tostring(settings.SnipeMaxPrice), tostring(snipeLedger.Spent), tostring(snipeReserved()), tostring(snipeLedger.Bought))
     if text ~= lastSnipeStatus then
         lastSnipeStatus = text
@@ -413,8 +433,7 @@ local function marketCall(action, ...)
     if action == "buy" then
         local args = {...}
         if not active() or not settings.SnipeEnabled or state.HunterTeleporting
-            or not wholePoints(args[3]) or args[3] > settings.SnipeMaxPrice
-            or not snipeMatches(state.SnipePurchaseMutation, state.SnipePurchaseGiant)
+            or not wholePoints(args[3]) or args[3] > (STATE.snipeCap(state.SnipePurchaseMutation, state.SnipePurchaseGiant) or -1)
             or not table.find(settings.SnipeFruits, state.SnipePurchaseFruit) then
             marketBusy = false
             return {ok = false, code = "Cancelled"}
@@ -713,12 +732,31 @@ local uiOk, uiError = pcall(function()
     puddlesConsole = puddlesTab:CreateConsole({name = "Snow collected", text = "Chop only mode is off", height = 100, follow = true, maxLines = 12})
     local snipeTab = window:CreateTab({name = "Market snipe"})
     toggles.SnipeEnabled = snipeTab:CreateToggle({name = "Auto Buy Matching Mutation Fruits", description = "Keeps buying matching fruits at or below your price cap while you have Points; no total spending budget", value = settings.SnipeEnabled, forgetState = true, callback = function(v) setSetting("SnipeEnabled", v) end})
-    state.SnipePriceControl = snipeTab:CreateInput({name = "Maximum P Per Fruit Listing", numeric = true, min = 0, max = 1000000000000, value = tostring(settings.SnipeMaxPrice), forgetState = true,
+    state.SnipePriceControl = snipeTab:CreateInput({name = "Default maximum P per listing", numeric = true, min = 0, max = 1000000000000, value = tostring(settings.SnipeMaxPrice), forgetState = true,
         validate = function(text) return wholePoints(tonumber(text)), "Enter whole Points" end,
         callback = function(text) local n = tonumber(text);if wholePoints(n) then setSetting("SnipeMaxPrice", n) end end})
+    do
+        local function priceInput(key, label, hint)
+            snipeTab:CreateInput({name = label .. " max (P)", description = hint,
+                placeholder = "Default", value = settings.SnipeCaps[key] and tostring(settings.SnipeCaps[key]) or "",
+                forgetState = true, validate = function(text)
+                    return text:match("^%s*$") ~= nil or wholePoints(tonumber(text)), "Use whole Points or clear the field"
+                end, callback = function(text)
+                    if initializing then return end
+                    local n = tonumber(text)
+                    if not wholePoints(n) and not text:match("^%s*$") then return end
+                    settings.SnipeCaps[key] = n
+                    saveSettings()
+                end})
+        end
+        priceInput("Nebula", "Nebula")
+        priceInput("Divine", "Divine")
+        priceInput("Stack", "Nebula + Divine", "Replaces both individual caps when both are selected and present. Blank uses the lower cap.")
+        priceInput("Giant", "Giant 1000%+", "For a Giant with a selected mutation, the lower matching limit applies.")
+    end
     state.SnipeMutationControl = snipeTab:CreateDropdown({name = "Mutations To Buy (Includes Stacks)", options = snipeMutationOptions, multiSelect = true, value = table.clone(settings.SnipeMutations), forgetState = true,
         callback = function(names) local selected = {};for _, name in ipairs(names) do if table.find(snipeMutationOptions, name) then table.insert(selected, name) end end;setSetting("SnipeMutations", selected) end})
-    toggles.SnipeGiant1000 = snipeTab:CreateToggle({name = "Also Buy Giant 1000%+ Fruit", description = "Any 1000% Giant fruit qualifies, including Normal and extra mutations; uses your maximum P per listing", value = settings.SnipeGiant1000, forgetState = true, callback = function(v) setSetting("SnipeGiant1000", v) end})
+    toggles.SnipeGiant1000 = snipeTab:CreateToggle({name = "Also Buy Giant 1000%+ Fruit", description = "Any 1000% Giant fruit qualifies, including Normal and extra mutations; uses the Giant price limit", value = settings.SnipeGiant1000, forgetState = true, callback = function(v) setSetting("SnipeGiant1000", v) end})
     state.SnipeFruitControl = snipeTab:CreateDropdown({name = "Fruit Types To Scan (Fewer = Faster Cycle)", options = fruitNames, multiSelect = true, value = table.clone(settings.SnipeFruits), forgetState = true,
         callback = function(names) local selected = {};for _, name in ipairs(names) do if validFruitNames[name] then table.insert(selected, name) end end;setSetting("SnipeFruits", selected) end})
     snipeTab:CreateButton({name = "Preview Prices Once (No Purchases)", callback = function() state.SnipePreviewRequested = true end})
@@ -727,7 +765,7 @@ local uiOk, uiError = pcall(function()
         snipeLedger.Spent += snipeReserved();table.clear(snipeLedger.Pending)
         saveSnipeLedger();snipeStatus("Pending amounts counted as spent; check market history/inbox")
     end})
-    snipeConsole = snipeTab:CreateConsole({name = "Snipe Status And Price Limit", text = "FRUITS | Selected mutations OR enabled Giant 1000%+ (any extra mutations). No total spending budget; maximum P per listing still applies. Purchased targets are kept out of 10 P auto listings.", height = 180, follow = true, maxLines = 25})
+    snipeConsole = snipeTab:CreateConsole({name = "Snipe Status And Price Limit", text = "Limits apply per listing. Blank individual limits use the default. The lowest applicable limit wins. No total spending budget.", height = 180, follow = true, maxLines = 25})
     local salesTab = window:CreateTab({name = "Pet sales"})
     toggles.Sell = salesTab:CreateToggle({name = "Sell Non-Bunnies When Bag Full", description = "Waits for the 100-pet bag limit; keeps locked and placed pets", value = settings.Sell, forgetState = true, callback = function(v) setSetting("Sell", v) end})
     toggles.Market = salesTab:CreateToggle({name = "List Bunnies At 10 Points", description = "Uses open market slots; listing does not guarantee a buyer", value = settings.Market, forgetState = true, callback = function(v) setSetting("Market", v) end})
@@ -1130,7 +1168,7 @@ local function snipeQuoteAllowed(fruit, group, offer)
     if type(group) ~= "table" or group.Tier ~= fruit or group.Name ~= fruit or type(group.Key) ~= "string" or not snipeMatches(group.Mutation, group.Giant) then return false end
     if type(offer) ~= "table" or type(offer.Id) ~= "string" or offer.Id == "" or offer.Mine ~= false then return false end
     if offer.Currency ~= nil and offer.Currency ~= "Points" then return false end
-    if not wholePoints(offer.Price) or offer.Price < MarketConfig.MinPrice or offer.Price > settings.SnipeMaxPrice then return false end
+    if not wholePoints(offer.Price) or offer.Price < MarketConfig.MinPrice or offer.Price > (STATE.snipeCap(group.Mutation, group.Giant) or -1) then return false end
     if offer.EndsAt ~= nil and (type(offer.EndsAt) ~= "number" or offer.EndsAt <= workspace:GetServerTimeNow()) then return false end
     if snipeLedger.Pending[offer.Id] then return false end
     return true
@@ -1223,8 +1261,10 @@ task.spawn(function()
                 if #matches == 0 then snipeStatus(fruit .. ": no selected mutation listed") end
                 for _, group in ipairs(matches) do
                     if not STATE.alive() or state.HunterTeleporting then break end
-                    snipeStatus(string.format("%s%s%s %s: lowest %s P%s", preview and "PREVIEW " or "", snipeGiant(group.Giant) and "Giant " .. tostring(group.Giant) .. "% " or "", group.Mutation, fruit, tostring(group.Lowest), group.Lowest > settings.SnipeMaxPrice and " (above cap)" or ""))
-                    if not preview and active() and settings.SnipeEnabled and group.Lowest <= settings.SnipeMaxPrice then
+                    local cap = STATE.snipeCap(group.Mutation, group.Giant)
+                    if not cap then continue end
+                    snipeStatus(string.format("%s%s%s %s: lowest %s P | limit %s P%s", preview and "PREVIEW " or "", snipeGiant(group.Giant) and "Giant " .. tostring(group.Giant) .. "% " or "", group.Mutation, fruit, tostring(group.Lowest), tostring(cap), group.Lowest > cap and " (above cap)" or ""))
+                    if not preview and active() and settings.SnipeEnabled and group.Lowest <= cap then
                         local offers = marketCall("offers", "Fruit", "Points", fruit, group.Key, 1)
                         if type(offers) == "table" and offers.ok and type(offers.entries) == "table" then
                             table.sort(offers.entries, function(a, b) return (tonumber(a.Price) or math.huge) < (tonumber(b.Price) or math.huge) end)
