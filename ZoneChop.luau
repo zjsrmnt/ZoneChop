@@ -10,7 +10,7 @@ local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
 while not Players.LocalPlayer do task.wait(0.25) end
 local player = Players.LocalPlayer
-local REVISION = "ZoneChop 2.10"
+local REVISION = "ZoneChop 2.11"
 -- Resolve executor capabilities once. Preserve the optional host runner.
 local sharedEnvironment = type(getgenv) == "function" and getgenv() or _G
 local api = {
@@ -629,8 +629,8 @@ local uiOk, uiError = pcall(function()
         state.TrainingBubbleConsole = train:CreateConsole({name = "Free training bubbles", text = "Background activation for training bubbles. Skips x50, x1000 and x10000.", height = 70})
         state.TrainConsole = train:CreateConsole({name = "Training status", text = "Detects the Training sign and nearby stump automatically.", height = 88})
     end
-    local fruitTab = window:CreateTab({name = "Fruit farm"})
-    toggles.FruitFarm = fruitTab:CreateToggle({name = "Chop And Collect On Tree Reset", description = "Picks up only fruit matching Chop per zone. Chopping also requires enough Force.", value = settings.FruitFarm, forgetState = true, callback = function(v) setSetting("FruitFarm", v) end})
+    local fruitTab = window:CreateTab({name = "Fruit Farm & Zones"})
+    toggles.FruitFarm = fruitTab:CreateToggle({name = "Chop And Collect On Tree Reset", description = "Uses the zone checklists below to chop and collect matching fruit. Chopping requires enough Force.", value = settings.FruitFarm, forgetState = true, callback = function(v) setSetting("FruitFarm", v) end})
     toggles.FruitPriority = fruitTab:CreateToggle({name = "Collect Rare Mutations As They Spawn", description = "Works with regular fruit farming off; chosen zones only, then resumes the Bunny cycle", value = settings.FruitPriority, forgetState = true, callback = function(v) setSetting("FruitPriority", v) end})
     local chosenLabels = {}
     for _, index in ipairs(settings.FruitZones) do table.insert(chosenLabels, labelByZone[index]) end
@@ -657,7 +657,7 @@ local uiOk, uiError = pcall(function()
         state.refreshAccess = function() panel:Set(accessText()) end
     end
     do
-        local tab = window:CreateTab({name = "Chop per zone"})
+        local tab = fruitTab
         local names, options = {}, {}
         local function add(name)
             if type(name) ~= "string" then return end
@@ -2784,8 +2784,29 @@ function STATE.trainOrChop(plot)
     local target, entries = STATE.farmTarget()
     state.TrainBlocked = target ~= nil
     state.NextTrainCheck = os.clock() + 0.25
+    local atBase = Zones.plotAt(root.Position) == plot
+    local now = os.clock()
+    local travel = state.TrainTravel
+    if travel then
+        local arrived = (travel.destination == "Base" and atBase) or (travel.destination == "Farm" and not atBase)
+        if not arrived and now < travel.deadline then return end
+        state.TrainTravel = nil
+        if arrived then state.TrainTravelAttempt = nil end
+    end
+
+    local destination = target and "Farm" or "Base"
+    if state.TrainTravelAttempt ~= destination then state.TrainTravelAttempt = nil end
     if target then
+        state.TrainLastTargetAt = now
         STATE.resetTraining()
+        if atBase and state.TrainTravelAttempt ~= "Farm" then
+            state.TrainTravelAttempt = "Farm"
+            if STATE.travelButton("Farm") then
+                state.TrainTravel = {destination="Farm",deadline=now+3}
+                STATE.trainMessage("Going to the farm")
+                return
+            end
+        end
         STATE.trainMessage("Chopping target in Zone " .. target.Index)
         if puddlesPriority() then
             puddles.step(plot, target)
@@ -2795,11 +2816,21 @@ function STATE.trainOrChop(plot)
         return
     end
 
-    if Zones.plotAt(root.Position) ~= plot then
+    if not atBase then
         state.TrainOnPad, state.TrainLast = false, nil
-        STATE.trainMessage("No ready tree. Walking to your base.")
+        if now - (state.TrainLastTargetAt or -math.huge) < 2 then return end
+        if state.TrainTravelAttempt ~= "Base" then
+            state.TrainTravelAttempt = "Base"
+            if STATE.travelButton("Base") then
+                state.TrainTravel = {destination="Base",deadline=now+3}
+                STATE.trainMessage("Teleporting to your base")
+                return
+            end
+        end
+        STATE.trainMessage("Base travel unavailable. Walking to your base.")
         if not enterPlot(plot, function() return STATE.trainingIdle(plot) end) then return end
     end
+    state.TrainTravelAttempt = nil
     STATE.trainStep(plot)
 end
 
@@ -2904,6 +2935,48 @@ do
         for _, connection in pairs(connections) do
             local readable, enabled = pcall(function() return connection.Enabled end)
             if not readable or enabled ~= false then return true end
+        end
+        return false
+    end
+
+    function STATE.travelButton(destination)
+        local gui = player:FindFirstChildOfClass("PlayerGui")
+        if not gui or not dispatchSignal then return false end
+        local groups = {}
+        for _, node in ipairs(gui:GetDescendants()) do
+            if not node:IsA("TextLabel") and not node:IsA("TextButton") then continue end
+            local label = node.Text:match("^%s*(.-)%s*$")
+            if label ~= "Base" and label ~= "Farm" then continue end
+            local ancestor, button, screen, visible = node, nil, nil, true
+            while ancestor and ancestor ~= gui do
+                if ancestor:IsA("GuiObject") and not ancestor.Visible then visible = false; break end
+                if not button and ancestor:IsA("GuiButton") then button = ancestor end
+                if ancestor:IsA("ScreenGui") then
+                    if ancestor.Enabled then screen = ancestor end
+                    break
+                end
+                ancestor = ancestor.Parent
+            end
+            if visible and screen and button and button.Interactable and button.Active and not button.Modal then
+                local group = groups[screen] or {}
+                if group[label] and group[label] ~= button then group.ambiguous = true end
+                group[label] = button
+                groups[screen] = group
+            end
+        end
+        local selected
+        for _, group in pairs(groups) do
+            if not group.ambiguous and group.Base and group.Farm and group.Base ~= group.Farm then
+                if selected then return false end
+                selected = group[destination]
+            end
+        end
+        if not selected then return false end
+        if connected(selected.Activated) ~= false and selected.Activated then
+            return pcall(dispatchSignal,selected.Activated,nil,0)
+        end
+        if selected.MouseButton1Click and connected(selected.MouseButton1Click) == true then
+            return pcall(dispatchSignal,selected.MouseButton1Click)
         end
         return false
     end
