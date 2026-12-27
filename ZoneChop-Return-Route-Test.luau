@@ -29,6 +29,9 @@ local CHECKPOINT_TRIGGER, CHECKPOINT_MAX, MAX_LEGS = 180, 155, 40
 -- Longer legs still use Roblox waypoints. Reject large detours and jumps
 -- on lookahead legs, then let the original short checkpoint planner handle them.
 local LOOKAHEAD_MAX_DISTANCE = 520
+local LOOKAHEAD_SPANS = {10,9,8,7,6,5,3,2,1}
+-- The prefetched first waypoint is valid only near the previous leg's endpoint.
+local HANDOFF_RADIUS, HANDOFF_HEIGHT = 4, 8
 local tripStartedAt
 
 local function running()
@@ -91,10 +94,12 @@ local function pathTo(startPoint, goal)
     return steps
 end
 
-local function candidate(name, origin, destinations)
+local function candidate(name, origin, destinations, active)
     local distance, previous, waypoints = 0,origin,{}
     for _, goal in ipairs(destinations) do
+        if not active() then return nil,"planning stopped" end
         local steps, reason = pathTo(previous,goal)
+        if not active() then return nil,"planning stopped" end
         if not steps then return nil,reason end
         for _, step in ipairs(steps) do
             local position = step.Position
@@ -108,7 +113,7 @@ local function candidate(name, origin, destinations)
     return {name=name,distance=distance,waypoints=waypoints}
 end
 
-local function plan(origin, center, axis, depth, speed, preferEntrance)
+local function plan(origin, center, axis, depth, speed, preferEntrance, active)
     local goal = center-axis*depth
     local plans = {{name="direct navigation",points={goal}}}
     if (origin-center):Dot(axis)>12 then
@@ -117,8 +122,8 @@ local function plan(origin, center, axis, depth, speed, preferEntrance)
     if preferEntrance and #plans>1 then plans[1],plans[2]=plans[2],plans[1] end
     local best
     for _, spec in ipairs(plans) do
-        if not running() then return nil end
-        local route, reason = candidate(spec.name,origin,spec.points)
+        local route, reason = candidate(spec.name,origin,spec.points,active)
+        if not active() then return nil end
         if route then
             print(string.format("[Return Test] %s | %.1f studs | ~%.1fs at current WalkSpeed",route.name,route.distance,route.distance/speed))
             if not best or (not preferEntrance and route.distance < best.distance) then best=route end
@@ -131,22 +136,24 @@ local function plan(origin, center, axis, depth, speed, preferEntrance)
     return best,goal
 end
 
-local function planLookahead(origin, loadedZones, currentZone)
+local function planLookahead(origin, loadedZones, currentZone, maxSpan, active)
     local skipped = {}
-    for span=math.min(5,currentZone-1),2,-1 do
-        if not running() then return nil end
+    for _, span in ipairs(LOOKAHEAD_SPANS) do
+        if span>maxSpan or span>=currentZone then continue end
+        if not active() then return nil end
         local index = currentZone-span
         local target = loadedZones[index]
         local reason
         if not target then
             reason = "ground not loaded"
-        elseif target.gain < 28 or target.distance > LOOKAHEAD_MAX_DISTANCE then
+        elseif target.gain < (span==1 and 22 or 28) or target.distance > LOOKAHEAD_MAX_DISTANCE then
             reason = "outside lookahead range"
         else
-            local route, failure = candidate(target.name,origin,{target.point})
+            local route, failure = candidate(target.name,origin,{target.point},active)
+            if not active() then return nil end
             if not route then
                 reason = failure
-            elseif route.distance > target.distance*(span>=4 and 1.18 or 1.35) then
+            elseif route.distance > target.distance*(span>=5 and 1.18 or 1.35) then
                 reason = "detour too long"
             else
                 for _, step in ipairs(route.waypoints) do
@@ -156,8 +163,11 @@ local function planLookahead(origin, loadedZones, currentZone)
                     end
                 end
                 if not reason then
-                    print(string.format("[Return Test] LOOKAHEAD | %d zones | Zone%d to Zone%d%s",span,currentZone,index,
-                        #skipped>0 and (" | skipped "..table.concat(skipped,", ")) or ""))
+                    local tier = span>=5 and "5-10" or span>=2 and "2-3" or "1"
+                    local reduced = (maxSpan>=5 and span<5) or (maxSpan>=2 and span==1)
+                    print(string.format("[Return Test] LOOKAHEAD | tier %s | %d zone(s) | Zone%d to Zone%d%s",tier,span,currentZone,index,
+                        #skipped>0 and ((reduced and " | fallback; skipped " or " | skipped ")..table.concat(skipped,", ")) or ""))
+                    route.lookaheadSpan, route.lookaheadTier = span, tier
                     return route,target.point
                 end
             end
@@ -169,7 +179,7 @@ local function planLookahead(origin, loadedZones, currentZone)
     end
 end
 
-local function planCheckpoint(origin, center, axis, rotate)
+local function planCheckpoint(origin, center, axis, rotate, maxSpan, active)
     local lobby = workspace:FindFirstChild("Lobby")
     local zones = lobby and lobby:FindFirstChild("TreeZones")
     local depth = (origin-center):Dot(axis)
@@ -185,7 +195,7 @@ local function planCheckpoint(origin, center, axis, rotate)
         local gain = depth - (point-center):Dot(axis)
         local distance = horizontal(origin,point)
         local index = tonumber(zone.Name:match("^Zone(%d+)$"))
-        if index and not rotate then
+        if index and maxSpan>0 then
             loadedZones[index] = {point=point,name=zone.Name.." ground",gain=gain,distance=distance}
             if distance < nearest then
                 currentZone, nearest = index, distance
@@ -195,11 +205,13 @@ local function planCheckpoint(origin, center, axis, rotate)
             table.insert(grounded,{point=point,name=zone.Name.." ground",gain=gain})
         end
     end
-    if rotate then
-        print("[Return Test] LOOKAHEAD | original checkpoint reroute after an unsuccessful leg")
-    elseif currentZone and nearest <= CHECKPOINT_MAX then
-        local route, goal = planLookahead(origin,loadedZones,currentZone)
+    if maxSpan>0 and currentZone and nearest <= CHECKPOINT_MAX then
+        local route, goal = planLookahead(origin,loadedZones,currentZone,maxSpan,active)
         if route then return route,goal end
+    end
+    if not active() then return nil end
+    if rotate then
+        print("[Return Test] LOOKAHEAD | fallback to original checkpoint reroute")
     end
     table.sort(grounded,function(a,b) return a.gain>b.gain end)
     -- If this portion of the forest has not streamed, try short inward goals
@@ -222,8 +234,8 @@ local function planCheckpoint(origin, center, axis, rotate)
     end
     local best, goal, bestScore
     for _, nextStop in ipairs(candidates) do
-        if not running() then return nil end
-        local route = candidate(nextStop.name,origin,{nextStop.point})
+        local route = candidate(nextStop.name,origin,{nextStop.point},active)
+        if not active() then return nil end
         if route and route.distance<=CHECKPOINT_MAX*1.6 then
             local score = route.distance + horizontal(nextStop.point,center)
             if not bestScore or score<bestScore then best,goal,bestScore=route,nextStop.point,score end
@@ -285,12 +297,16 @@ local function runTest()
         return safeSide(root.Position) and "Arrived on the safe side | secured inventory not confirmed"
             or "Fruit stopped being carried before reaching the safe side"
     end
-    local function walk(route)
+    local function walk(route, onStart)
         for index, step in ipairs(route.waypoints) do
             if not stillCarrying() then return false,"carry ended, curtain closed, or test stopped" end
             if horizontal(root.Position,step.Position) <= WAYPOINT_REACH then continue end
             if step.Action == Enum.PathWaypointAction.Jump then human.Jump = true end
             human:MoveTo(step.Position)
+            if onStart then
+                onStart()
+                onStart = nil
+            end
             local best, progressAt, refreshAt = horizontal(root.Position,step.Position),os.clock(),os.clock()+4
             while stillCarrying() do
                 local distance, now = horizontal(root.Position,step.Position),os.clock()
@@ -307,48 +323,99 @@ local function runTest()
         return stillCarrying(), "route interrupted"
     end
 
+    local function chooseRoute(origin, depth, maxSpan, recovering, active)
+        local distance = horizontal(origin,center-axis*depth)
+        if distance <= CHECKPOINT_TRIGGER then
+            local route, goal = plan(origin,center,axis,depth,math.max(1,human.WalkSpeed),recovering,active)
+            if route then return route,goal,false end
+        end
+        if not active() then return nil end
+        local route, goal = planCheckpoint(origin,center,axis,recovering,maxSpan,active)
+        return route,goal,route~=nil
+    end
+
+    local function prefetchNext(route, depth)
+        local job = {origin=route.waypoints[#route.waypoints].Position}
+        task.spawn(function()
+            local function active()
+                return not job.discarded and stillCarrying()
+            end
+            if not active() then return end
+            local ok, nextRoute, goal, checkpoint = pcall(chooseRoute,job.origin,depth,10,false,active)
+            if not active() then return end
+            if ok and nextRoute then
+                job.route, job.goal, job.checkpoint = nextRoute, goal, checkpoint
+                print("[Return Test] PREFETCH | Ready: "..nextRoute.name)
+            else
+                job.reason = ok and "no route from the projected endpoint" or tostring(nextRoute)
+            end
+        end)
+        return job
+    end
+
     if curtainClosed() then return "Curtain is closed. Test again while the forest entrance is open." end
     if follow then tripStartedAt = os.clock() end
     local depth = 18
     local stalls = 0
+    local maxSpan = 10
+    local pendingRoute
     for leg=1,MAX_LEGS do
         if not stillCarrying() or stalls>REPLAN_LIMIT then break end
         local origin = root.Position
-        local target = center-axis*depth
-        local speed = math.max(1,human.WalkSpeed)
         local route, goal, checkpoint
-        if horizontal(origin,target) > CHECKPOINT_TRIGGER then
-            route,goal = planCheckpoint(origin,center,axis,stalls>0)
-            checkpoint = route ~= nil
-        else
-            route,goal = plan(origin,center,axis,depth,speed,stalls>0)
+        if pendingRoute then
+            local job = pendingRoute
+            pendingRoute = nil
+            job.discarded = true
+            if job.route and horizontal(origin,job.origin)<=HANDOFF_RADIUS
+                and math.abs(origin.Y-job.origin.Y)<=HANDOFF_HEIGHT then
+                route, goal, checkpoint = job.route, job.goal, job.checkpoint
+                print("[Return Test] PREFETCH | Handoff: "..route.name)
+            else
+                local reason = job.route and "position changed" or job.reason or "route not ready"
+                print("[Return Test] PREFETCH | Replanning from current position: "..reason)
+            end
         end
-        if not route and horizontal(origin,target) <= CHECKPOINT_TRIGGER then
-            route,goal = planCheckpoint(origin,center,axis,stalls>0)
-            checkpoint = route ~= nil
+        if not route then
+            route, goal, checkpoint = chooseRoute(origin,depth,maxSpan,stalls>0,stillCarrying)
         end
         if not running() then return "Stopped" end
         if not route then
             stalls += 1
+            maxSpan = 0
             print("[Return Test] No route on leg "..leg .. " | refreshing after streamed geometry settles")
             if follow and stalls<=REPLAN_LIMIT then task.wait(1) end
             if not follow then return "No walkable route found" end
         elseif not follow then
             if not stillCarrying() then return "Carry or curtain state changed during planning" end
             if horizontal(origin,root.Position)>4 then return "Starting position changed. Stand still and rerun." end
-            local lines = {string.format("BEST | %s | %.1f studs | ~%.1fs | %s %s",route.name,route.distance,route.distance/speed,checkpoint and "first checkpoint" or "safe point",tostring(goal))}
+            local lines = {string.format("BEST | %s | %.1f studs | ~%.1fs | %s %s",route.name,route.distance,route.distance/math.max(1,human.WalkSpeed),checkpoint and "first checkpoint" or "safe point",tostring(goal))}
             for i, step in ipairs(route.waypoints) do
                 table.insert(lines,string.format("%d | %s | %s",i,tostring(step.Position),tostring(step.Action)))
             end
             return table.concat(lines,"\n")
         else
-            print(string.format("[Return Test] %s %d | %s | %.1f studs",checkpoint and "Checkpoint leg" or "Safe-zone leg",leg,route.name,route.distance))
-            local reached, reason = walk(route)
+            local activeTier = route.lookaheadTier and (" | active tier "..route.lookaheadTier) or ""
+            print(string.format("[Return Test] %s %d | %s | %.1f studs%s",checkpoint and "Checkpoint leg" or "Safe-zone leg",leg,route.name,route.distance,activeTier))
+            local onStart
+            if checkpoint and leg<MAX_LEGS then
+                onStart = function() pendingRoute = prefetchNext(route,depth) end
+            end
+            local reached, reason = walk(route,onStart)
             if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
             if reached and checkpoint and (origin-root.Position):Dot(axis) >= 18 and not safeSide(root.Position) then
                 stalls = 0
-                task.wait(0.15) -- Allow nearby geometry to stream before the next leg.
-            elseif reached and safeSide(root.Position) then
+                maxSpan = 10
+                -- Only retain the original streaming pause if prefetch could not
+                -- already provide the next validated route.
+                if not pendingRoute or not pendingRoute.route then task.wait(0.15) end
+                continue
+            end
+            if pendingRoute then
+                pendingRoute.discarded = true
+                pendingRoute = nil
+            end
+            if reached and safeSide(root.Position) then
                 print("[Return Test] Safe side reached. Checking delivery.")
                 local result = waitForDelivery()
                 if result ~= "Still carrying" then return result end
@@ -359,9 +426,15 @@ local function runTest()
                 end
             elseif not reached then
                 stalls += 1
+                local span = route.lookaheadSpan or 0
+                maxSpan = span>=5 and 3 or span>=2 and 1 or 0
                 print("[Return Test] Replan | "..reason)
+                if maxSpan>0 then
+                    print("[Return Test] LOOKAHEAD | blocked; fallback to tier "..(maxSpan==3 and "2-3" or "1"))
+                end
             else
                 stalls += 1
+                maxSpan = 0
                 print("[Return Test] Route ended without enough inward progress. Replanning.")
             end
         end
