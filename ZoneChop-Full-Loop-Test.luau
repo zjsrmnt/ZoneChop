@@ -34,7 +34,7 @@ gui.Name = "ZoneChopFullLoop"
 gui.ResetOnSpawn = false
 gui.DisplayOrder = 100
 local panel = Instance.new("Frame")
-panel.Size = UDim2.fromOffset(254,62)
+panel.Size = UDim2.fromOffset(254,108)
 panel.Position = UDim2.new(0.5,-127,0,8)
 panel.BackgroundColor3 = Color3.fromRGB(23,29,42)
 panel.Parent = gui
@@ -62,6 +62,11 @@ toggle.BackgroundTransparency = 0
 toggle.TextColor3 = Color3.fromRGB(16,29,38)
 Instance.new("UICorner",toggle).CornerRadius = UDim.new(0,9)
 local close = control("TextButton",218,8,36,46,"×",23)
+local zoneOnly = false
+local zoneButton = control("TextButton",12,62,230,36,"Chop Zone 28   •   OFF",14)
+zoneButton.BackgroundTransparency = 0
+zoneButton.BackgroundColor3 = Color3.fromRGB(49,62,82)
+Instance.new("UICorner",zoneButton).CornerRadius = UDim.new(0,8)
 local phaseName = "Ready"
 local function render()
     toggle.Text = pausedAt and "Run" or "Pause"
@@ -89,6 +94,13 @@ function run.closePanel()
     gui:Destroy()
 end
 close.Activated:Connect(run.closePanel)
+zoneButton.Activated:Connect(function()
+    zoneOnly = not zoneOnly
+    zoneButton.Text = zoneOnly and "Chop Zone 28   •   ON" or "Chop Zone 28   •   OFF"
+    zoneButton.BackgroundColor3 = zoneOnly and Color3.fromRGB(19,112,94) or Color3.fromRGB(49,62,82)
+    title.Text = zoneOnly and "Zone 28 only" or options.furthest and "Furthest tree" or "Nearest tree"
+    print("[Mode] "..title.Text)
+end)
 toggle.Activated:Connect(function()
     if pausedAt then
         local main = environment.ChopTreeMossEggAuto
@@ -435,17 +447,19 @@ local function navigate(destination, zone, needed, uid)
         and environment.ChopTreeMossEggAuto.Settings and environment.ChopTreeMossEggAuto.Settings.Enabled then
         return "Pause ZoneChop automation before using follow mode"
     end
-    local center, axis, grounded = gate()
-    if not center then return "ForestCurtain return reference is unavailable" end
-    if not grounded then print("[Return Test] Zone 1 ground unavailable. Using the main script's curtain heading fallback.") end
-    local sideways = Vector3.new(-axis.Z,0,axis.X)
+    local center, axis, grounded
     if destination then
         local delta = root.Position-destination
         local flat = Vector3.new(delta.X,0,delta.Z)
         if flat.Magnitude<=WAYPOINT_REACH then return "Reached" end
         axis = flat.Unit
         center = destination+axis*18
+    else
+        center, axis, grounded = gate()
+        if not center then return "ForestCurtain return reference is unavailable" end
+        if not grounded then print("[Return Test] Zone 1 ground unavailable. Using the main script's curtain heading fallback.") end
     end
+    local sideways = Vector3.new(-axis.Z,0,axis.X)
     local known = not destination and secured(fruit,uid)
     local avoidedParts, avoidedSpots = {}, {}
     local function routeClearance()
@@ -794,7 +808,12 @@ local function cycles()
     local ZONE_COUNT = 29
     local lobby = workspace:FindFirstChild("Lobby")
     local zones = lobby and lobby:FindFirstChild("TreeZones")
-    if not player or not zones then warn("[Field Scan] TreeZones unavailable. Run in the field."); return end
+    while not zones and running() do
+        status.Text="Loading TreeZones"
+        lobby=workspace:FindFirstChild("Lobby")
+        zones=lobby and lobby:FindFirstChild("TreeZones")
+        task.wait(0.3)
+    end
     
     local mainState = environment.ChopTreeMossEggAuto
     if not running() then warn("[Full Loop] Pause main automation before starting."); return end
@@ -869,7 +888,15 @@ local function cycles()
         local giant = tonumber(object:GetAttribute("Giant")) or 0
         return tostring(mutation) .. " " .. tostring(fruit) .. (giant > 0 and (" / Giant " .. giant .. "%") or "")
     end
-    assert(hasChecklist and catalogue and type(settings.FruitZones)=="table","Load your saved zone checklist first")
+    assert(catalogue,"Tree catalogue unavailable")
+    local selected = {}
+    for _, index in ipairs(settings.FruitZones or {}) do selected[tonumber(index) or index]=true end
+    local lastReason
+    local function blocked(reason)
+        if lastReason~=reason then print("[Movement] "..reason) end
+        lastReason=reason
+        status.Text=reason
+    end
     local collection = game:GetService("CollectionService")
     local chop = egg.Remotes.TreeChop
     local retries = setmetatable({}, {__mode="k"})
@@ -880,30 +907,79 @@ local function cycles()
         print(string.format("[Cycle %d] [Phase: %s] %.1fs",count+1,text,activeTime()-started))
     end
     local function allowed(index)
-        if not catalogue.Zones[index] or not table.find(settings.FruitZones,index) then return false end
+        if zoneOnly and index~=28 or not zoneOnly and not selected[index] then return false,"Zone disabled" end
+        if not catalogue.Zones[index] then return false,"Zone data missing" end
         local force = tonumber(player:GetAttribute("Force"))
         local required = tonumber(catalogue.recommendedForce(index))
-        return force and required and required>=0 and force>=required and force<math.huge
+        if not force or not required or required<0 then return false,"Force data missing" end
+        return force>=required and force<math.huge,"Force "..force.." / "..required
     end
     local function selectTree(root)
         local best, distance
+        if not hasChecklist then return nil,"Load saved checklist" end
+        if not zoneOnly and not next(selected) then return nil,"No zones selected" end
+        local reason, travelIndex
         for index=1,ZONE_COUNT do
+            if zoneOnly and index~=28 or not zoneOnly and not selected[index] then continue end
+            local eligible, why = allowed(index)
+            if not eligible then reason=reason or why; continue end
+            if filters[index].none then reason="Checklist set to None"; continue end
             local zone = zones:FindFirstChild("Zone"..index)
             local folder = zone and zone:FindFirstChild("Trees")
-            if not folder or not allowed(index) then continue end
-            for _, tree in ipairs(folder:GetChildren()) do
+            local trees = folder and folder:GetChildren() or {}
+            if #trees==0 then
+                reason="Zone "..index.." trees unloaded"
+                if not travelIndex or options.furthest then travelIndex=index end
+            end
+            for _, tree in ipairs(trees) do
                 local trunk = tree:FindFirstChild("TrunkBase")
-                if not trunk or not trunk:IsA("BasePart") or not tree:IsA("Model") then continue end
-                if (tree:GetAttribute("Health") or 0)<=0 or not matches(tree,index) then continue end
-                if (retries[tree] or 0)>activeTime() then continue end
+                if not trunk or not trunk:IsA("BasePart") or not tree:IsA("Model") then reason="Missing TrunkBase"; continue end
+                if (tree:GetAttribute("Health") or 0)<=0 then reason="Waiting for respawn"; continue end
+                local match, rejection=matches(tree,index)
+                if not match then reason=rejection; continue end
+                if (retries[tree] or 0)>activeTime() then reason=reason or "Retry cooldown"; continue end
                 local d = horizontal(root.Position,trunk.Position)
+                if not (d<math.huge and math.abs(trunk.Position.Y)<math.huge) then reason="Invalid tree position"; continue end
                 if not best or (options.furthest and d>distance) or (not options.furthest and d<distance) then
                     best = {tree=tree,index=index,trunk=trunk,id=tree:GetAttribute("TreeId"),folder=folder}
                     distance = d
                 end
             end
         end
-        return best
+        return best,reason,travelIndex
+    end
+    local function approachZone(index,root)
+        local function point(i)
+            local zone=zones:FindFirstChild("Zone"..i)
+            local ground=zone and zone:FindFirstChild("Ground")
+            if ground and ground:IsA("BasePart") then
+                return ground.Position+Vector3.new(0,ground.Size.Y/2+3,0)
+            end
+        end
+        local goal=point(index)
+        if not goal then
+            local first, start
+            for i=2,ZONE_COUNT do
+                local pos=point(i)
+                if pos and start then
+                    goal=start+(pos-start)*((index-first)/(i-first))
+                    break
+                elseif pos then first,start=i,pos end
+            end
+        end
+        if not goal then
+            local center,axis=gate()
+            if center then goal=center+axis*16 end
+        end
+        if not goal then blocked("No zone or gate position"); return end
+        if horizontal(root.Position,goal)<5 then return end
+        local mode=zoneOnly
+        phase("Loading Zone "..index)
+        navigate(goal,index,function()
+            local zone=zones:FindFirstChild("Zone"..index)
+            local trees=zone and zone:FindFirstChild("Trees")
+            return mode==zoneOnly and allowed(index) and (not trees or #trees:GetChildren()==0)
+        end)
     end
     local function equip(character,human)
         for _, bag in ipairs({character,player:FindFirstChildOfClass("Backpack")}) do
@@ -926,15 +1002,17 @@ local function cycles()
             return active() and tree.Parent==target.folder and base.Parent==tree and tree:GetAttribute("TreeId")==target.id
                 and (tree:GetAttribute("Health") or 0)>0 and matches(tree,index)
         end
+        print(string.format("[Target] Zone %d | %s | %s | (%.1f, %.1f, %.1f)",index,label(tree),tree.Name or "Tree",origin.X,origin.Y,origin.Z))
         local axe = equip(character,human)
         if not axe then return nil,"Axe unavailable" end
         phase("Going to Tree")
-        print(string.format("[Target] Zone %d | %s | %.1f studs",index,label(tree),horizontal(root.Position,origin)))
         local delta = Vector3.new(root.Position.X-origin.X,0,root.Position.Z-origin.Z)
         if delta.Magnitude<0.1 then delta=Vector3.new(1,0,0) end
         local spot = origin+delta.Unit*math.clamp(catalogue.Reach-3,1,7)
         spot = Vector3.new(spot.X,origin.Y-base.Size.Y/2+3,spot.Z)
-        if navigate(spot,index,needed)~="Reached" or not needed() then return nil,"Target changed" end
+        local result=navigate(spot,index,needed)
+        if result~="Reached" then return nil,result end
+        if not needed() then return nil,"Tree no longer eligible" end
         if (root.Position-origin).Magnitude>catalogue.Reach then
             navigate(spot-delta.Unit*3,index,needed)
         end
@@ -1000,7 +1078,7 @@ local function cycles()
         end
         return nil,"Matching pickup not confirmed"
     end
-    print("[Full Loop] "..(options.furthest and "Furthest" or "Nearest").." eligible loaded tree")
+    print("[Full Loop] "..title.Text)
     while running() do
         phase("Chop/Scan")
         local uid
@@ -1008,14 +1086,21 @@ local function cycles()
             local character = player.Character
             local root = character and character:FindFirstChild("HumanoidRootPart")
             local human = character and character:FindFirstChildOfClass("Humanoid")
-            local target = root and human and human.Health>0 and not treeModule:GetAttribute("CurtainClosed") and selectTree(root)
+            local target, why, travelIndex
+            if not root or not human or human.Health<=0 then why="Waiting for character"
+            elseif treeModule:GetAttribute("CurtainClosed") then why="Curtain closed"
+            else target,why,travelIndex=selectTree(root) end
             if target then
+                lastReason=nil
                 local reason
                 uid,reason=fetch(target,character,root,human)
                 if reason then
-                    print("[Scan] "..reason)
+                    blocked(reason)
                     retries[target.tree]=activeTime()+5
                 end
+            else
+                blocked(why or "No valid tree")
+                if travelIndex then approachZone(travelIndex,root) end
             end
             if not player:GetAttribute("CarriedFruit") then task.wait(0.35) end
         end
