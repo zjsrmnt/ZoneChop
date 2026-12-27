@@ -1359,6 +1359,18 @@ local function walkTo(destination, stillNeeded)
 end
 
 do
+    -- Diagnostics only. Rate-limit routine guard messages and detail one scan per 15 seconds.
+    local nextDetail, lastLog = 0, {}
+    local function pathOf(item)
+        if not item then return "nil" end
+        return item.GetFullName and item:GetFullName() or tostring(item.Name)
+    end
+    function STATE.trainTrace(key, ...)
+        local now = os.clock()
+        if now < (lastLog[key] or 0) then return end
+        lastLog[key] = now + 10
+        print("[Trunk Audit]", key, ...)
+    end
     local cooldown = setmetatable({}, {__mode="k"})
     local function trainingActive() return active() and settings.AutoTrain and not state.HunterTeleporting end
     local function trainingName(text)
@@ -1435,57 +1447,102 @@ do
                 if clear then return target end
             end
         end
+        STATE.trainTrace("No clear standing spot in eight directions",pathOf(stump))
     return nil
     end
 
     local preferredPad, preferredRadius, preferredPlot
     local function locate(root, cooldown, plot)
+        local detailed = os.clock() >= nextDetail
+        local counted, accepted, total, eligible, lines = {}, {}, 0, 0, 0
+        local function detail(...)
+            if not detailed then return end
+            lines += 1
+            if lines <= 40 then print("[Trunk Audit]", ...) end
+        end
+        if detailed then
+            nextDetail = os.clock()+15
+            detail("Searching",pathOf(plot),"Workspace and PlayerGui | sign radius 24 | vertical limit 14")
+        end
         if preferredPad and preferredPlot==plot and preferredPad:IsDescendantOf(workspace)
             and Zones.plotAt(preferredPad.Position)==plot and (cooldown[preferredPad] or 0)<=os.clock() then
+            detail("Reusing confirmed pad",pathOf(preferredPad))
             return preferredPad, preferredRadius
         end
         local best, score, bestRadius
         local function consider(part, rank, radius)
-            if not rank or (cooldown[part] or 0) > os.clock() or Zones.plotAt(part.Position) ~= plot then return end
+            if not counted[part] then counted[part]=true; total+=1 end
+            if not rank or (cooldown[part] or 0) > os.clock() or Zones.plotAt(part.Position) ~= plot then
+                if detailed then detail(pathOf(part),not rank and "no rank" or (cooldown[part] or 0)>os.clock() and "pad cooldown" or "outside owned plot") end
+                return
+            end
             local value = rank - math.min(50, (root.Position - part.Position).Magnitude / 20)
+            if not accepted[part] then
+                accepted[part]=true
+                eligible+=1
+                if detailed then detail(pathOf(part),radius and "stump" or "pad","score",value) end
+            end
             if not score or value > score then best, score, bestRadius = part, value, radius end
         end
         local seen = {}
         local function inspectSign(anchor)
             if not anchor or seen[anchor] then return end
             if anchor:IsA("Attachment") then anchor = anchor.Parent end
-            if not anchor or not anchor:IsA("BasePart") or not anchor.Anchored or not anchor:IsDescendantOf(workspace) or Zones.plotAt(anchor.Position) ~= plot then return end
+            if not anchor or not anchor:IsA("BasePart") or not anchor.Anchored or not anchor:IsDescendantOf(workspace) or Zones.plotAt(anchor.Position) ~= plot then
+                if detailed then
+                    local reason = not anchor and "missing anchor"
+                        or not anchor:IsA("BasePart") and "not a part"
+                        or not anchor.Anchored and "unanchored"
+                        or not anchor:IsDescendantOf(workspace) and "outside Workspace"
+                        or "outside owned plot"
+                    detail("Sign skipped",pathOf(anchor),reason)
+                end
+                return
+            end
             seen[anchor] = true
+            if detailed then detail("Inspecting sign",pathOf(anchor)) end
             for _, part in ipairs(workspace:GetPartBoundsInRadius(anchor.Position, 24)) do
-                if part == anchor or not part.Anchored then continue end
+                if part == anchor or not part.Anchored then
+                    if detailed and part~=anchor then detail(pathOf(part),"unanchored") end
+                    continue
+                end
                 local delta = part.Position - anchor.Position
                 local distance = Vector3.new(delta.X,0,delta.Z).Magnitude
-                if distance > 24 or math.abs(delta.Y) > 14 then continue end
+                if distance > 24 or math.abs(delta.Y) > 14 then
+                    if detailed then detail(pathOf(part),"outside sign range",distance,delta.Y) end
+                    continue
+                end
                 local radius = stumpRadius(part)
                 if radius and distance > 1.5 then
                     consider(part, 210 - distance, radius)
                 elseif part.Size.Y <= 3 and math.min(part.Size.X,part.Size.Z) >= 3
                     and math.max(part.Size.X,part.Size.Z) <= 60 and delta.Y <= 1 then
                     consider(part, 85 - distance)
+                elseif detailed then
+                    detail(pathOf(part),radius and "too close to sign" or "fails stump and floor tests","size",part.Size,"height offset",delta.Y)
                 end
             end
         end
         local function inspectText(obj)
             if not (obj:IsA("TextLabel") or obj:IsA("TextButton")) or not trainingName(obj.Text) then return end
             local gui = obj:FindFirstAncestorWhichIsA("BillboardGui") or obj:FindFirstAncestorWhichIsA("SurfaceGui")
+            if detailed and not gui then detail(pathOf(obj),"training text has no BillboardGui or SurfaceGui") end
             if gui then inspectSign(gui.Adornee or gui.Parent) end
         end
         if typeof(plot) == "Instance" then
             for _,item in ipairs(plot:GetDescendants()) do
                 if item:IsA("BasePart") then
                     local rank = partScore(item)
+                    if detailed and not rank and item.Name:lower():find("trunk") then
+                        detail(pathOf(item),"direct lookup rejected",not item.Anchored and "unanchored" or math.min(item.Size.X,item.Size.Z)<2 and "too narrow" or "no eligible training ancestry")
+                    end
                     if rank then consider(item,rank+40,stumpRadius(item)) end
                 else inspectText(item) end
             end
         end
         for i, obj in ipairs(workspace:GetDescendants()) do
-            if best and score >= 120 then break end
-            if i % 1500 == 0 then task.wait(); if not trainingActive() then return end end
+            if best and score >= 120 then detail("Workspace early exit at score",score); break end
+            if i % 1500 == 0 then task.wait(); if not trainingActive() then detail("Training became inactive during scan"); return end end
             if obj:IsA("BasePart") then
                 local rank = partScore(obj)
                 if rank then
@@ -1499,6 +1556,9 @@ do
         end
         local gui = player:FindFirstChildOfClass("PlayerGui")
         if gui then for _, label in ipairs(gui:GetDescendants()) do inspectText(label) end end
+        if detailed then
+            print("[Trunk Audit] Ranked",total,"eligible",eligible,"selected",pathOf(best),"score",score,"omitted details",math.max(0,lines-40))
+        end
         return best, bestRadius
     end
 
@@ -1526,6 +1586,7 @@ do
         end
         state.TrainPad, state.TrainPoint, state.TrainLast = nil, nil, nil
         state.TrainScan = os.clock() + 8
+        STATE.trainTrace("Retry in 8 seconds",pathOf(pad))
         STATE.trainMessage("Trying a different training position")
     end
     function STATE.ownsBase(plot)
@@ -1533,13 +1594,13 @@ do
     end
     function STATE.trainStep(plot)
         local force = tonumber(player:GetAttribute("Force") or "")
-        if not force then STATE.trainMessage("Waiting for Force");return end
+        if not force then STATE.trainMessage("Waiting for Force");STATE.trainTrace("Force unavailable"); return end
         local character, humanoid, root = characterParts()
-        if not root or not humanoid or humanoid.Health <= 0 then STATE.trainMessage("Waiting for character");return end
+        if not root or not humanoid or humanoid.Health <= 0 then STATE.trainMessage("Waiting for character");STATE.trainTrace("Character unavailable"); return end
         local function inside()
             return trainingActive() and STATE.ownsBase(plot) and player.Character == character and humanoid.Health > 0 and root.Parent == character and Zones.plotAt(root.Position) == plot
         end
-        if not inside() then STATE.trainMessage("Waiting to enter your own base");return end
+        if not inside() then STATE.trainMessage("Waiting to enter your own base");STATE.trainTrace("Outside owned base or training inactive"); return end
         if state.TrainPlot ~= plot or state.TrainRoot ~= root or (state.TrainPad and not state.TrainPad:IsDescendantOf(workspace)) then
             state.TrainPoint, state.TrainPad, state.TrainLast, state.TrainScan = nil,nil,nil,nil
             state.TrainRoot, state.TrainPlot = root, plot
@@ -1548,18 +1609,25 @@ do
             if os.clock() < (state.TrainScan or 0) then return end
             state.TrainScan = os.clock() + 4
             local pad, radius = locate(root, cooldown, plot)
-            if not inside() then return end
+            if not inside() then
+                STATE.trainTrace("Base or character changed during scan")
+                return
+            end
             if not pad then STATE.trainMessage("Searching for the Training sign or pad");return end
             state.TrainPad, state.TrainRadius = pad, radius
             state.TrainPoint = destination(pad, character, humanoid, root, radius)
-            if not state.TrainPoint or Zones.plotAt(state.TrainPoint) ~= plot then retryPad();return end
+            STATE.trainTrace("Standing point",pathOf(pad),state.TrainPoint,"radius",radius)
+            if not state.TrainPoint or Zones.plotAt(state.TrainPoint) ~= plot then STATE.trainTrace("Standing point missing or outside plot"); retryPad();return end
         end
         local point = state.TrainPoint
         local function needed()
             return inside() and state.TrainPoint == point and state.TrainPad:IsDescendantOf(workspace)
                 and Zones.plotAt(point) == plot and Zones.plotAt(state.TrainPad.Position) == plot and STATE.trainingIdle(plot)
         end
-        if not needed() then return end
+        if not needed() then
+            STATE.trainTrace("Training point no longer needed")
+            return
+        end
         local delta = point-root.Position
         if delta.Magnitude > 4 then
             state.TrainOnPad = false
@@ -3520,9 +3588,13 @@ function STATE.trainingIdle(plot)
 end
 
 function STATE.trainOrChop(plot)
-    if not active() or not settings.AutoTrain or not STATE.ownsBase(plot) or state.HunterTeleporting then return end
+    if not active() or not settings.AutoTrain or not STATE.ownsBase(plot) or state.HunterTeleporting then
+        STATE.trainTrace("Entry blocked","enabled",settings.Enabled,"autoTrain",settings.AutoTrain,"teleport",state.HunterTeleporting,"owner",plot and plot:GetAttribute("OwnerUserId"))
+        return
+    end
     -- A fetch or delivery is active work, regardless of how far away the fruit is.
     if state.FruitRouteActive or state.FruitPhase or player:GetAttribute("CarriedFruit") ~= nil then
+        STATE.trainTrace("Fruit guard","route",state.RouteToken~=nil,"fetch",state.FruitRouteActive,"phase",state.FruitPhase,"carried",player:GetAttribute("CarriedFruit"))
         state.TrainIdleSince = nil
         state.TrainLastTargetAt = os.clock()
         return
@@ -3549,6 +3621,7 @@ function STATE.trainOrChop(plot)
 
     if not target then state.TrainTravelAttempt = nil end
     if target then
+        STATE.trainTrace("Chop target takes priority",target.Index)
         state.TrainIdleReset = nil
         state.TrainLastTargetAt = now
         STATE.resetTraining()
@@ -3566,6 +3639,7 @@ function STATE.trainOrChop(plot)
     end
 
     if not atBase then
+        STATE.trainTrace("Outside base","reset requested",state.TrainIdleReset)
         state.TrainOnPad, state.TrainLast = false, nil
         if now - (state.TrainLastTargetAt or -math.huge) < 2 then return end
         if not state.TrainIdleReset then
