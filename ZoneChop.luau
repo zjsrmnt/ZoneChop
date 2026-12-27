@@ -1403,8 +1403,20 @@ do
 
     local attempts = setmetatable({}, {__mode="k"})
 
+    local function isTrainingLogBark(part)
+        local log = part.Parent
+        return part.Name == "Bark" and log and log.Name == "TrainingLog"
+            and log.Parent and log.Parent.Name == "Training"
+    end
+
     local function stumpRadius(part)
         local size = part.Size
+        -- The training log has a named bark part. Its outer dimensions
+        -- give the standing offset without relying on its color or mesh shape.
+        if isTrainingLogBark(part) then
+            local radius = math.max(size.X, size.Z)/2
+            if radius >= 1 and radius <= 9 then return radius end
+        end
         local width, depth = size.X, size.Z
         if part:IsA("Part") and part.Shape == Enum.PartType.Cylinder then
             if math.abs(part.CFrame.RightVector.Y) < 0.8 then return nil end
@@ -1422,7 +1434,7 @@ do
     return nil
     end
 
-    local function besideStump(stump, radius, root, height)
+    local function besideStump(stump, radius, root, height, plot)
         local params = RaycastParams.new()
         params.FilterType = Enum.RaycastFilterType.Exclude
         params.FilterDescendantsInstances = {root.Parent}
@@ -1444,7 +1456,7 @@ do
                         break
                     end
                 end
-                if clear then return target end
+                if clear and Zones.plotAt(target) == plot then return target end
             end
         end
         STATE.trainTrace("No clear standing spot in eight directions",pathOf(stump))
@@ -1477,6 +1489,7 @@ do
                 return
             end
             local value = rank - math.min(50, (root.Position - part.Position).Magnitude / 20)
+            if radius and isTrainingLogBark(part) then value += 100 end
             if not accepted[part] then
                 accepted[part]=true
                 eligible+=1
@@ -1562,10 +1575,10 @@ do
         return best, bestRadius
     end
 
-    local function destination(pad, character, humanoid, root, radius)
+    local function destination(pad, character, humanoid, root, radius, plot)
         local height = root.Size.Y/2 + humanoid.HipHeight
         if humanoid.RigType == Enum.HumanoidRigType.R6 then height += 2 end
-        if radius then return besideStump(pad, radius, root, height) end
+        if radius then return besideStump(pad, radius, root, height, plot) end
         if pad.CanCollide then return pad.Position + Vector3.new(0, pad.Size.Y/2 + height, 0) end
         local params = RaycastParams.new()
         params.FilterType = Enum.RaycastFilterType.Exclude
@@ -1615,7 +1628,7 @@ do
             end
             if not pad then STATE.trainMessage("Searching for the Training sign or pad");return end
             state.TrainPad, state.TrainRadius = pad, radius
-            state.TrainPoint = destination(pad, character, humanoid, root, radius)
+            state.TrainPoint = destination(pad, character, humanoid, root, radius, plot)
             STATE.trainTrace("Standing point",pathOf(pad),state.TrainPoint,"radius",radius)
             if not state.TrainPoint or Zones.plotAt(state.TrainPoint) ~= plot then STATE.trainTrace("Standing point missing or outside plot"); retryPad();return end
         end
@@ -1634,7 +1647,10 @@ do
             STATE.trainMessage("Walking to training area | Force " .. force)
             state.TrainLast = nil
             local dest = delta.Magnitude > 150 and root.Position + delta.Unit * 150 or point
-            if not walkSegment(dest,needed) and needed() then retryPad() end
+            if not walkSegment(dest,needed) and needed() then
+                STATE.trainTrace("Could not walk to training point",pathOf(state.TrainPad),dest)
+                retryPad()
+            end
             return
         end
         if state.TrainPad:GetAttribute("TrainingZone") == true and not state.TrainRadius then
