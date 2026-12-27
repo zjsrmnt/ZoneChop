@@ -1244,13 +1244,33 @@ local function walkSegment(destination, stillNeeded, forcePath)
         if not needed() then return stopWalking() end
         if waypoint.Action == Enum.PathWaypointAction.Jump then humanoid.Jump = true end
         humanoid:MoveTo(waypoint.Position)
+        local fetchingFruit = state.FruitRouteActive and player:GetAttribute("CarriedFruit") == nil
         local deadline = os.clock() + 5
         local progressAt = os.clock()
         local previousPosition = root.Position
-        while needed() and os.clock() < deadline do
+        local bestDistance = math.huge
+        local nextMoveRefresh = os.clock() + 4
+        -- Fruit routes time out on stalled progress toward the current waypoint.
+        while needed() and (fetchingFruit or os.clock() < deadline) do
             local delta = root.Position - waypoint.Position
-            if Vector2.new(delta.X, delta.Z).Magnitude < 2.2 then break end
-            if (root.Position - previousPosition).Magnitude > 1 then
+            local distance = Vector2.new(delta.X, delta.Z).Magnitude
+            if distance < 2.2 then break end
+            if fetchingFruit then
+                local now = os.clock()
+                if distance < bestDistance - 0.5 then
+                    bestDistance, progressAt = distance, now
+                elseif now - progressAt >= 5 then
+                    if direct then
+                        humanoid:MoveTo(root.Position)
+                        return walkSegment(destination, stillNeeded, true)
+                    end
+                    return stopWalking()
+                end
+                if now >= nextMoveRefresh then
+                    humanoid:MoveTo(waypoint.Position)
+                    nextMoveRefresh = now + 4
+                end
+            elseif (root.Position - previousPosition).Magnitude > 1 then
                 progressAt = os.clock()
                 previousPosition = root.Position
             elseif os.clock() - progressAt > 0.8 then
@@ -2632,6 +2652,7 @@ local function collectFruitDrop(plot, drop, index, fromChop, sourceId)
     local ok, result = pcall(retrieveFruitDrop,plot,drop,index,fromChop,sourceId)
     state.FruitRouteActive = false
     state.TrainIdleSince = nil
+    state.TrainLastTargetAt = os.clock() -- Start the idle grace period after pickup or cancellation.
     if not ok then
         warn("[ZoneChop] Fruit route: " .. tostring(result))
         status("Fruit route interrupted. Rechecking the target.")
@@ -3047,6 +3068,12 @@ end
 
 function STATE.trainOrChop(plot)
     if not active() or not settings.AutoTrain or not STATE.ownsBase(plot) or state.HunterTeleporting then return end
+    -- A fetch or delivery is active work, regardless of how far away the fruit is.
+    if state.FruitRouteActive or state.FruitPhase or player:GetAttribute("CarriedFruit") ~= nil then
+        state.TrainIdleSince = nil
+        state.TrainLastTargetAt = os.clock()
+        return
+    end
     local character, humanoid, root = characterParts()
     if not character or not character:IsDescendantOf(workspace)
         or not humanoid or humanoid.Health <= 0 or not root or root.Parent ~= character or root.Anchored then
