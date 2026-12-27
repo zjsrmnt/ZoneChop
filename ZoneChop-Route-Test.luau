@@ -1,6 +1,17 @@
 -- ZoneChop walkable route test. Read-only. Run in the field.
 local DURATION, ZONE_COUNT, ZONES_PER_TICK = 90, 29, 4
 local MAX_CANDIDATES, ROUTE_INTERVAL = 5, 5
+local options = ...
+local testFilter
+if type(options) == "table" and options.testZone ~= nil then
+    local zone = tonumber(options.testZone)
+    if not zone or zone % 1 ~= 0 or zone < 1 or zone > ZONE_COUNT
+        or type(options.testFruit) ~= "string" or type(options.testMutation) ~= "string" then
+        warn("[Route Test] Test override needs testZone, testFruit, and testMutation.")
+        return
+    end
+    testFilter = {zone=zone,fruit=options.testFruit,mutation=options.testMutation}
+end
 local pathfinding = game:GetService("PathfindingService")
 local SOURCE_ID_MAX_AGE = 45
 local player = game:GetService("Players").LocalPlayer
@@ -49,6 +60,10 @@ for index, info in ipairs(catalogue and catalogue.Zones or {}) do
 end
 
 local function matches(object, index)
+    if testFilter then
+        return index == testFilter.zone and object:GetAttribute("Fruit") == testFilter.fruit
+            and clean(object:GetAttribute("Mutation") or "Normal") == clean(testFilter.mutation), "outside the test-only filter"
+    end
     local enabled = filters[index]
     if not enabled then return false, "checklist unavailable" end
     if enabled.none then return false, "zone checklist is set to None" end
@@ -211,7 +226,7 @@ local function reportRoute(candidates)
     local root = character and character:FindFirstChild("HumanoidRootPart")
     if not root then latestRouteStatus = "Character unavailable"; return end
     if #candidates == 0 then
-        latestRouteStatus = hasChecklist and "No eligible dropped fruit" or "ZoneChop checklist unavailable"
+        latestRouteStatus = (testFilter or hasChecklist) and "No eligible dropped fruit" or "ZoneChop checklist unavailable"
         print("[Route Test] " .. latestRouteStatus)
         return
     end
@@ -285,7 +300,10 @@ local function reportCoverage()
     print(string.format("[Field Scan] COVERAGE %d/%d zones visible | %d with observed trees | active %d | cut %d | unknown %d",loaded,ZONE_COUNT,populated,active,cut,unknown))
 end
 
-print("[Field Scan] STARTED for " .. DURATION .. " seconds. Walk or play normally. " .. (hasChecklist and "Read saved/live ZoneChop checklist." or "No ZoneChop checklist found. Reporting observations only."))
+if testFilter then
+    print(string.format("[Route Test] Test-only filter | Zone %02d | %s %s",testFilter.zone,testFilter.mutation,testFilter.fruit))
+end
+print("[Field Scan] STARTED for " .. DURATION .. " seconds. " .. (testFilter and "Using the test-only filter." or hasChecklist and "Read saved/live ZoneChop checklist." or "No ZoneChop checklist found. Reporting observations only."))
 local deadline = os.clock()+DURATION
 repeat
     for _=1,ZONES_PER_TICK do
