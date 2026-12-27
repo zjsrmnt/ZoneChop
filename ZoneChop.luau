@@ -3803,14 +3803,15 @@ function STATE.trainOrChop(plot)
         state.TrainOnPad, state.TrainLast = false, nil
         -- Require ten stationary seconds on the same character after routing ends.
         if not state.TrainIdleSince or state.IdleRoot ~= root
-            or (root.Position - state.IdlePosition).Magnitude >= 1
-            or humanoid.MoveDirection.Magnitude > 0
+            or (root.Position - state.IdlePosition).Magnitude >= 0.25
             or (state.TrainLastTargetAt or 0) > state.TrainIdleSince then
             state.IdleRoot, state.IdlePosition = root, root.Position
             state.TrainIdleSince = now
             return
         end
-        if now - state.TrainIdleSince < 10 then return end
+        -- Movement intent can persist against a wall. Only real progress restarts the clock.
+        local idleLimit = humanoid.MoveDirection.Magnitude > 0 and 12 or 10
+        if now - state.TrainIdleSince < idleLimit then return end
         if not state.TrainIdleReset then
             state.TrainIdleReset = true
             STATE.trainMessage("No ready tree. Resetting to base.")
