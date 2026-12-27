@@ -23,14 +23,12 @@ local follow = options.follow == true
 -- after two seconds with less than one stud of improvement on the current step.
 local AGENT = {AgentRadius=2, AgentHeight=5, AgentCanJump=true, WaypointSpacing=10}
 local WIDE_AGENT = {AgentRadius=4, AgentHeight=5, AgentCanJump=true, WaypointSpacing=10}
-local WAYPOINT_REACH, PROGRESS, STALL_SECONDS, REPLAN_LIMIT = 2.2, 1, 2, 6
+local WAYPOINT_REACH, PROGRESS, STALL_SECONDS = 2.2, 1, 0.65
 -- The tree-only sweep adds padding to the standard agent radius.
 local TREE_CLEARANCE, AVOID_CLEARANCE, AVOID_SECONDS = 3, 4.5, 14
 local WIDE_RETRY_LIMIT = 2
-local ESCAPE_SECONDS = 1.1
-local WAIT_FOR_FRUIT, RETURN_LIMIT = 90, 180
--- Keep distant requests short enough for client streaming, with room for retries.
-local CHECKPOINT_TRIGGER, CHECKPOINT_MAX, MAX_LEGS = 180, 155, 80
+local WAIT_FOR_FRUIT = 90
+local CHECKPOINT_TRIGGER, CHECKPOINT_MAX = 180, 155
 -- Longer legs still use Roblox waypoints. Reject large detours and jumps
 -- on lookahead legs, then let the original short checkpoint planner handle them.
 local LOOKAHEAD_MAX_DISTANCE = 520
@@ -356,7 +354,6 @@ local function runTest()
     local pending = type(environment.ChopTreeMossEggAuto) == "table" and environment.ChopTreeMossEggAuto.PendingDelivery
     local uid = type(pending) == "table" and pending.Fruit == fruit and pending.Uid or nil
     local known = secured(fruit,uid)
-    local deadline = os.clock()+RETURN_LIMIT
     local avoidedParts, avoidedSpots = {}, {}
     local function routeClearance()
         local folders, parts, spots = treeFolders(), {}, {}
@@ -391,7 +388,7 @@ local function runTest()
         return treeModule and treeModule:GetAttribute("CurtainClosed") == true
     end
     local function stillCarrying()
-        return running() and sameCharacter() and os.clock()<deadline
+        return running() and sameCharacter()
             and player:GetAttribute("CarriedFruit")==fruit and not curtainClosed()
     end
     local function waitForDelivery()
@@ -409,12 +406,11 @@ local function runTest()
         return safeSide(root.Position) and "Arrived on the safe side | secured inventory not confirmed"
             or "Fruit stopped being carried before reaching the safe side"
     end
-    local function walk(route, onStart, stallSeconds, forceJump)
+    local function walk(route, onStart)
         for index, step in ipairs(route.waypoints) do
             if not stillCarrying() then return false,"carry ended, curtain closed, or test stopped" end
             if horizontal(root.Position,step.Position) <= WAYPOINT_REACH then continue end
-            if forceJump or step.Action == Enum.PathWaypointAction.Jump then human.Jump = true end
-            forceJump = false
+            if step.Action == Enum.PathWaypointAction.Jump then human.Jump = true end
             human:MoveTo(step.Position)
             if onStart then
                 onStart()
@@ -430,8 +426,7 @@ local function runTest()
                     continue
                 end
                 if distance < best-PROGRESS then best,progressAt=distance,now end
-                if now-progressAt >= (stallSeconds or STALL_SECONDS) then
-                    human:MoveTo(root.Position)
+                if now-progressAt >= STALL_SECONDS then
                     return false,"stalled at waypoint "..index,step.Position
                 end
                 if now>=refreshAt then human:MoveTo(step.Position); refreshAt=now+4 end
@@ -441,7 +436,7 @@ local function runTest()
         return stillCarrying(), "route interrupted"
     end
 
-    local function recover(blockedPoint, attempt)
+    local function rememberBlock(blockedPoint)
         local origin = root.Position
         local approach = Vector3.new(blockedPoint.X-origin.X,0,blockedPoint.Z-origin.Z)
         if approach.Magnitude<0.05 then return end
@@ -465,26 +460,6 @@ local function runTest()
             table.insert(avoidedSpots,{position=origin+forward*math.min(5,horizontal(origin,blockedPoint)),untilTime=os.clock()+AVOID_SECONDS})
             print("[Return Test] RECOVERY | obstacle not identified | avoiding the stalled approach")
         end
-        clearance = routeClearance()
-        local left = {name="strafe left",offset=side*7-forward*3}
-        local right = {name="strafe right",offset=side*(-7)-forward*3}
-        local back = {name="step back",offset=forward*(-7)}
-        local jump = {name="jump and step back",offset=forward*(-7),jump=true}
-        local escapes = attempt%2==1 and {left,right,back,jump} or {right,left,back,jump}
-        for _, escape in ipairs(escapes) do
-            if not stillCarrying() then return end
-            local start = root.Position
-            local route = candidate(escape.name,start,{start+escape.offset},stillCarrying,clearance)
-            if route and route.distance<=18 then
-                print("[Return Test] RECOVERY | "..escape.name)
-                walk(route,nil,ESCAPE_SECONDS,escape.jump)
-                if horizontal(start,root.Position)>=3 then
-                    print("[Return Test] RECOVERY | cleared the approach; rerouting")
-                    return
-                end
-            end
-        end
-        print("[Return Test] RECOVERY | local escape failed; trying another route")
     end
 
     local function chooseRoute(origin, depth, maxSpan, recovering, active)
@@ -524,14 +499,93 @@ local function runTest()
     local stalls = 0
     local maxSpan = 10
     local pendingRoute
-    local lastFailure = "no route made sufficient progress"
-    local waitedForClearanceExpiry = false
-    for leg=1,MAX_LEGS do
-        if not stillCarrying() or stalls>REPLAN_LIMIT then break end
+    local leg = 0
+    local function pushUntilRoute(slide)
+        print("[Return Test] [Fallback: Brute-Force]")
+        local target = center-axis*depth
+        local side = Vector3.new(-axis.Z,0,axis.X)
+        local sign = stalls%2==0 and 1 or -1
+        local last = root.Position
+        local nextCheck = os.clock()+0.45
+        local nextScan = 0
+        local job
+        while stillCarrying() do
+            local position, now = root.Position, os.clock()
+            if player.GameplayPaused then
+                nextCheck = now+0.45
+            elseif safeSide(position) and (depth==18 or horizontal(position,target)<=WAYPOINT_REACH) then
+                if job then job.cancelled = true end
+                return {name="safe side",waypoints={},distance=0},target,false
+            else
+                if now>=nextCheck then
+                    slide = horizontal(position,last)<1
+                    if slide then sign = -sign end
+                    last, nextCheck = position, now+0.45
+                end
+                if job and job.done then
+                    local route = job.route
+                    if route and #route.waypoints>0 then
+                        -- Join only at a nearby waypoint, never reverse to a stale origin.
+                        local close = horizontal(position,job.origin)<=HANDOFF_RADIUS
+                            and math.abs(position.Y-job.origin.Y)<=HANDOFF_HEIGHT
+                        if not close then
+                            for i=1,#route.waypoints-1 do
+                                local point = route.waypoints[i].Position
+                                if horizontal(position,point)<=HANDOFF_RADIUS and math.abs(position.Y-point.Y)<=HANDOFF_HEIGHT then
+                                    route.waypoints = {table.unpack(route.waypoints,i+1)}
+                                    close = true
+                                    break
+                                end
+                            end
+                        end
+                        if close and horizontal(position,job.goal)>WAYPOINT_REACH
+                            and not routeBlock(position,route.waypoints,routeClearance()) then
+                            print("[Return Test] [Route Found: Auto-Resuming Route] "..route.name)
+                            return route,job.goal,job.checkpoint
+                        end
+                    end
+                    if not route then maxSpan = maxSpan>3 and 3 or 1 end
+                    job = nil
+                end
+                if slide then
+                    local delta = target-position
+                    local direction = Vector3.new(delta.X,0,delta.Z)
+                    if direction.Magnitude>0.1 then
+                        human.Jump = true
+                        human:MoveTo(position+direction.Unit*8+side*(sign*9))
+                    else
+                        human:MoveTo(target)
+                    end
+                else
+                    human:MoveTo(target)
+                end
+                if not job and now>=nextScan and stillCarrying() then
+                    local scan = {origin=root.Position}
+                    job = scan
+                    nextScan = now+0.25
+                    task.spawn(function()
+                        local function active() return not scan.cancelled and stillCarrying() end
+                        local ok,route,goal,checkpoint = pcall(chooseRoute,scan.origin,depth,maxSpan,true,active)
+                        if ok then
+                            scan.route,scan.goal,scan.checkpoint = route,goal,checkpoint
+                        elseif active() then
+                            print("[Return Test] Scan error | "..tostring(route))
+                        end
+                        scan.done = true
+                    end)
+                end
+            end
+            task.wait(0.05)
+        end
+        if job then job.cancelled = true end
+    end
+    while stillCarrying() do
+        leg += 1
         while follow and stillCarrying() and player.GameplayPaused do task.wait(0.1) end
         if not stillCarrying() then break end
         local origin = root.Position
         local route, goal, checkpoint
+        local needPush = stalls>0 and (not safeSide(origin) or depth==34)
         if pendingRoute then
             local job = pendingRoute
             pendingRoute = nil
@@ -550,35 +604,22 @@ local function runTest()
                 end
             end
             if not route then
+                needPush = true
                 print("[Return Test] PREFETCH | Replanning from current position: "..reason)
             end
         end
-        if not route then
+        if not route and not needPush then
             route, goal, checkpoint = chooseRoute(origin,depth,maxSpan,stalls>0,stillCarrying)
         end
         if not running() then return "Stopped" end
         if not route then
             if not follow then return "No walkable route found" end
-            if player.GameplayPaused then continue end
-            stalls += 1
-            maxSpan = maxSpan>3 and 3 or 1
-            lastFailure = "no walkable route or the approach is temporarily excluded"
-            if stalls<=REPLAN_LIMIT then
-                print(string.format("[Return Test] No route on leg %d | retry %d/%d | fallback to tier %s",leg,stalls,REPLAN_LIMIT,maxSpan==3 and "2-3" or "1"))
-                local retryAt = os.clock()+1
-                -- Before the final no-route check, let transient exclusions
-                -- expire once. The regular trunk padding still applies.
-                if stalls==REPLAN_LIMIT and not waitedForClearanceExpiry then
-                    waitedForClearanceExpiry = true
-                    for _, untilTime in pairs(avoidedParts) do retryAt = math.max(retryAt,untilTime) end
-                    for _, spot in ipairs(avoidedSpots) do retryAt = math.max(retryAt,spot.untilTime) end
-                    if retryAt-os.clock()>1 then
-                        print("[Return Test] RECOVERY | waiting for temporary exclusions to expire before the final retry")
-                    end
-                end
-                while stillCarrying() and os.clock()<retryAt do task.wait(0.1) end
-            end
-        elseif not follow then
+            if not needPush then maxSpan = maxSpan>3 and 3 or 1 end
+            route, goal, checkpoint = pushUntilRoute(stalls>0)
+            if not route then break end
+            origin = root.Position
+        end
+        if not follow then
             if not stillCarrying() then return "Carry or curtain state changed during planning" end
             if horizontal(origin,root.Position)>4 then return "Starting position changed. Stand still and rerun." end
             local lines = {string.format("BEST | %s | %.1f studs | ~%.1fs | %s %s",route.name,route.distance,route.distance/math.max(1,human.WalkSpeed),checkpoint and "first checkpoint" or "safe point",tostring(goal))}
@@ -593,18 +634,14 @@ local function runTest()
             end
             print(string.format("[Return Test] %s %d | %s | %.1f studs%s",checkpoint and "Checkpoint leg" or "Safe-zone leg",leg,route.name,route.distance,activeTier))
             local onStart
-            if checkpoint and leg<MAX_LEGS then
+            if checkpoint then
                 onStart = function() pendingRoute = prefetchNext(route,depth) end
             end
             local reached, reason, blockedPoint = walk(route,onStart)
             if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
             if reached and checkpoint and (origin-root.Position):Dot(axis) >= 18 and not safeSide(root.Position) then
                 stalls = 0
-                waitedForClearanceExpiry = false
                 maxSpan = 10
-                -- Only retain the original streaming pause if prefetch could not
-                -- already provide the next validated route.
-                if not pendingRoute or not pendingRoute.route then task.wait(0.15) end
                 continue
             end
             if pendingRoute then
@@ -616,7 +653,7 @@ local function runTest()
                 local result = waitForDelivery()
                 if result ~= "Still carrying" then return result end
                 stalls += 1
-                lastFailure = "fruit remained carried after reaching the safe side"
+                if depth==34 then return "Fruit still carried inside safe zone" end
                 if depth == 18 then
                     depth = 34
                     print("[Return Test] Still carrying. Checking the deeper lobby waypoint.")
@@ -624,19 +661,14 @@ local function runTest()
             elseif not reached then
                 if not stillCarrying() then break end
                 stalls += 1
-                lastFailure = reason
                 local span = route.lookaheadSpan or maxSpan
                 maxSpan = span>=5 and 3 or 1
                 print("[Return Test] Replan | "..reason)
                 print("[Return Test] LOOKAHEAD | blocked; fallback to tier "..(maxSpan==3 and "2-3" or "1"))
-                if blockedPoint and stalls<=REPLAN_LIMIT then
-                    recover(blockedPoint,stalls)
-                    if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
-                end
+                if blockedPoint then rememberBlock(blockedPoint) end
             else
                 stalls += 1
                 maxSpan = 1
-                lastFailure = "route made too little inward progress"
                 print("[Return Test] Route ended without enough inward progress. Replanning.")
             end
         end
@@ -648,14 +680,7 @@ local function runTest()
     if not running() then return "Stopped" end
     if not sameCharacter() then return "Character changed before delivery" end
     if curtainClosed() then return "Curtain closed before delivery" end
-    if os.clock()>=deadline then
-        return player.GameplayPaused and "Timed out waiting for map streaming" or "Return timed out before delivery"
-    end
-    if player:GetAttribute("CarriedFruit")~=fruit then return "Carried fruit changed before delivery" end
-    if stalls>REPLAN_LIMIT then
-        return string.format("Safe zone not reached after %d retries | %s",REPLAN_LIMIT,lastFailure)
-    end
-    return "Route-leg limit reached before delivery | "..lastFailure
+    return "Carried fruit changed before delivery"
 end
 
 local ok, result = pcall(runTest)
