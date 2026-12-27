@@ -26,9 +26,16 @@ local RECOVERY_AGENT = {AgentRadius=3, AgentHeight=5, AgentCanJump=true, Waypoin
 local WAYPOINT_REACH, PROGRESS, STALL_SECONDS, REPLAN_LIMIT = 2.2, 1, 2, 2
 local WAIT_FOR_FRUIT, RETURN_LIMIT = 90, 180
 local CLEARANCE_WAIT, CLEARANCE_DISTANCE = 20, 6
+-- Measure arrival at the two existing safe-side destinations, including height.
+local SAFE_DEPTH, DEEP_SAFE_DEPTH = 18, 34
+local SAFE_RADIUS, SAFE_HEIGHT = 7, 8
+-- A rise above both the starting height and waypoint elevation pauses the
+-- stall timer. Give the character up to six seconds to come back down.
+local LIFT_RISE, LIFT_SETTLE, LIFT_WAIT = 4, 1.5, 6
 -- Keep distant requests short enough for client streaming. Stop after 40 legs.
 local CHECKPOINT_TRIGGER, CHECKPOINT_MAX, MAX_LEGS = 235, 205, 40
 local completedLegs, recoveryCount, startedAt = 0, 0, nil
+local distanceRemaining
 
 local function running()
     return environment.ZoneChopReturnRouteTest == run
@@ -200,14 +207,20 @@ local function runTest()
     local center, axis, grounded = gate()
     if not center then return "ForestCurtain return reference is unavailable" end
     if not grounded then print("[Return Test] Zone 1 ground unavailable. Using the main script's curtain heading fallback.") end
-    local sideways = Vector3.new(-axis.Z,0,axis.X)
+    local safePoint, deepSafePoint = center-axis*SAFE_DEPTH, center-axis*DEEP_SAFE_DEPTH
+    distanceRemaining = function()
+        if player.Character ~= character or root.Parent ~= character then return nil end
+        local position = root.Position
+        return math.min((position-safePoint).Magnitude,(position-deepSafePoint).Magnitude)
+    end
     local pending = type(environment.ChopTreeMossEggAuto) == "table" and environment.ChopTreeMossEggAuto.PendingDelivery
     local uid = type(pending) == "table" and pending.Fruit == fruit and pending.Uid or nil
     local known = secured(fruit,uid)
     local deadline = os.clock()+RETURN_LIMIT
-    local function safeSide(position)
-        local delta = position-center
-        return delta:Dot(axis) <= -16 and math.abs(delta:Dot(sideways)) <= 20
+    local function insideSafeZone(position)
+        if (position-center):Dot(axis) > -16 then return false end
+        if math.abs(position.Y-safePoint.Y) > SAFE_HEIGHT then return false end
+        return math.min(horizontal(position,safePoint),horizontal(position,deepSafePoint)) <= SAFE_RADIUS
     end
     local function sameCharacter()
         return player.Character == character and root.Parent == character and human.Health>0
@@ -223,26 +236,35 @@ local function runTest()
         local limit = os.clock()+3
         repeat
             if not running() or not sameCharacter() then return "Return interrupted before confirmation" end
-            if player:GetAttribute("CarriedFruit") == nil and safeSide(root.Position) then
+            if player:GetAttribute("CarriedFruit") == nil and insideSafeZone(root.Position) then
                 for key in pairs(secured(fruit,uid)) do
-                    if not known[key] then return "DELIVERED | fruit cleared and secured inventory confirmed on the safe side" end
+                    if not known[key] then return "Inside safe zone | DELIVERED | secured inventory confirmed","ARRIVED" end
                 end
             end
             task.wait(0.1)
         until os.clock()>=limit
         if player:GetAttribute("CarriedFruit") ~= nil then return "Still carrying" end
-        return safeSide(root.Position) and "Arrived on the safe side | secured inventory not confirmed"
-            or "Fruit stopped being carried before reaching the safe side"
+        return insideSafeZone(root.Position) and "Safe point reached but secured inventory was not confirmed"
+            or "Fruit stopped being carried outside the safe zone"
     end
     local function walk(route)
         for index, step in ipairs(route.waypoints) do
             if not stillCarrying() then return false,"carry ended, curtain closed, or test stopped" end
             if horizontal(root.Position,step.Position) <= WAYPOINT_REACH then continue end
+            local liftBaseline = math.max(root.Position.Y,step.Position.Y)
             if step.Action == Enum.PathWaypointAction.Jump then human.Jump = true end
             human:MoveTo(step.Position)
             local best, progressAt, refreshAt = horizontal(root.Position,step.Position),os.clock(),os.clock()+4
             while stillCarrying() do
                 local distance, now = horizontal(root.Position,step.Position),os.clock()
+                if root.Position.Y >= liftBaseline+LIFT_RISE then
+                    print(string.format("[Return Test] LIFT DETECTED | %.1f studs above the waypoint baseline | waiting to settle",root.Position.Y-liftBaseline))
+                    local settleUntil = math.min(deadline,now+LIFT_WAIT)
+                    while stillCarrying() and os.clock()<settleUntil
+                        and root.Position.Y>liftBaseline+LIFT_SETTLE do task.wait(0.1) end
+                    local settled = root.Position.Y <= liftBaseline+LIFT_SETTLE
+                    return false,settled and "settled after vertical displacement" or "vertical displacement wait ended",nil,true
+                end
                 if distance <= WAYPOINT_REACH then break end
                 if distance < best-PROGRESS then best,progressAt=distance,now end
                 if now-progressAt >= STALL_SECONDS then
@@ -271,19 +293,23 @@ local function runTest()
             local route = candidate("clearance",origin,{origin+offset},AGENT)
             if route and route.distance <= 20 then
                 print("[Return Test] Trying a short clearance move before replanning.")
-                local reached = walk(route)
-                if reached and horizontal(root.Position,origin)>=4 then return true end
+                local _, reason, _, lifted = walk(route)
+                if lifted then
+                    print("[Return Test] Replan | "..reason)
+                    return false
+                end
                 if horizontal(root.Position,origin)>=4 then return true end
             end
         end
         return false
     end
 
-    if curtainClosed() then return "STOPPED | Curtain closed. No delivery confirmed." end
-    local depth = 18
+    if curtainClosed() then return "Curtain closed before the return began" end
+    local depth = SAFE_DEPTH
     startedAt = os.clock()
     local stalls = 0
     local usedManualClearance = false
+    local clearanceTimedOut = false
     for leg=1,MAX_LEGS do
         if not stillCarrying() then break end
         if stalls > REPLAN_LIMIT then
@@ -295,7 +321,11 @@ local function runTest()
             print("[Return Test] WAITING FOR CLEARANCE | Move about 6 studs into the open path to resume.")
             while stillCarrying() and os.clock() < waitUntil
                 and horizontal(stuckAt,root.Position) < CLEARANCE_DISTANCE do task.wait(0.15) end
-            if not stillCarrying() or horizontal(stuckAt,root.Position)<CLEARANCE_DISTANCE then break end
+            if not stillCarrying() then break end
+            if horizontal(stuckAt,root.Position)<CLEARANCE_DISTANCE then
+                clearanceTimedOut = true
+                break
+            end
             stalls = 1 -- Keep wider recovery routes active for the first resumed leg.
             print("[Return Test] CLEARANCE DETECTED | Replanning from your new position.")
         end
@@ -326,22 +356,24 @@ local function runTest()
             for i, step in ipairs(route.waypoints) do
                 table.insert(lines,string.format("%d | %s | %s",i,tostring(step.Position),tostring(step.Action)))
             end
-            return table.concat(lines,"\n")
+            return table.concat(lines,"\n"),"PREVIEW"
         else
             print(string.format("[Return Test] %s %d | %s | %.1f studs",checkpoint and "Checkpoint leg" or "Safe-zone leg",leg,route.name,route.distance))
             completedLegs += 1
-            local reached, reason, blockedPoint = walk(route)
+            local reached, reason, blockedPoint, lifted = walk(route)
             if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
-            if reached and checkpoint and (origin-root.Position):Dot(axis) >= 18 and not safeSide(root.Position) then
+            if lifted then
+                print("[Return Test] Replan | "..reason)
+            elseif reached and checkpoint and (origin-root.Position):Dot(axis) >= 18 and not insideSafeZone(root.Position) then
                 stalls = 0
                 task.wait() -- Yield so nearby navigation data can update.
-            elseif reached and safeSide(root.Position) then
+            elseif reached and insideSafeZone(root.Position) then
                 print("[Return Test] Safe side reached. Checking delivery.")
-                local result = waitForDelivery()
-                if result ~= "Still carrying" then return result end
+                local result, outcome = waitForDelivery()
+                if result ~= "Still carrying" then return result,outcome end
                 stalls += 1
-                if depth == 18 then
-                    depth = 34
+                if depth == SAFE_DEPTH then
+                    depth = DEEP_SAFE_DEPTH
                     print("[Return Test] Still carrying. Checking the deeper lobby waypoint.")
                 end
             elseif not reached then
@@ -360,14 +392,20 @@ local function runTest()
     if follow and sameCharacter() and (running() or environment.ZoneChopReturnRouteTest == nil) then
         human:MoveTo(root.Position)
     end
-    if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
     if not running() then return "Stopped" end
-    if curtainClosed() then return "STOPPED | Curtain closed before delivery. Fruit may still be carried." end
-    if stalls > REPLAN_LIMIT then return "STOPPED | Recovery limit reached and clearance did not resume the route. Fruit may still be carried." end
-    return "STOPPED | Return ended before delivery. Fruit may still be carried."
+    if not sameCharacter() then return "Character was lost or changed before delivery" end
+    if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
+    if curtainClosed() then return "Curtain closed before delivery" end
+    if os.clock()>=deadline then return "Return timed out before delivery" end
+    if player:GetAttribute("CarriedFruit")~=fruit then return "Carried fruit changed before delivery" end
+    if clearanceTimedOut then return "Recovery limit reached and manual clearance timed out" end
+    if stalls > REPLAN_LIMIT then return "Recovery limit reached after manual clearance" end
+    return "Route leg limit reached before delivery"
 end
 
-local ok, result = pcall(runTest)
+local ok, result, outcome = pcall(runTest)
 if environment.ZoneChopReturnRouteTest == run then environment.ZoneChopReturnRouteTest = nil end
+local remaining = distanceRemaining and distanceRemaining()
+local distance = remaining and string.format(" | %.1f studs remaining to nearest safe point",remaining) or " | Distance remaining unavailable"
 local metrics = follow and startedAt and string.format(" | %.1fs elapsed | %d legs attempted | %d stalls",os.clock()-startedAt,completedLegs,recoveryCount) or ""
-print("[Return Test] FINISHED | " .. (ok and result or ("Error: " .. tostring(result))) .. metrics)
+print("[Return Test] " .. (ok and outcome or "ABORTED") .. " | " .. (ok and result or ("Error: " .. tostring(result))) .. (outcome=="PREVIEW" and "" or distance) .. metrics)
