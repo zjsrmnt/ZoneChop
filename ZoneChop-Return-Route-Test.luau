@@ -23,7 +23,9 @@ local follow = options.follow == true
 -- after two seconds with less than one stud of improvement on the current step.
 local AGENT = {AgentRadius=2, AgentHeight=5, AgentCanJump=true, WaypointSpacing=10}
 local WAYPOINT_REACH, PROGRESS, STALL_SECONDS, REPLAN_LIMIT = 2.2, 1, 2, 2
-local WAIT_FOR_FRUIT, RETURN_LIMIT = 90, 100
+local WAIT_FOR_FRUIT, RETURN_LIMIT = 90, 180
+-- Keep distant requests short enough for client streaming. Stop after 40 legs.
+local CHECKPOINT_TRIGGER, CHECKPOINT_MAX, MAX_LEGS = 180, 155, 40
 
 local function running()
     return environment.ZoneChopReturnRouteTest == run
@@ -125,6 +127,56 @@ local function plan(origin, center, axis, depth, speed, preferEntrance)
     return best,goal
 end
 
+local function planCheckpoint(origin, center, axis, rotate)
+    local lobby = workspace:FindFirstChild("Lobby")
+    local zones = lobby and lobby:FindFirstChild("TreeZones")
+    local depth = (origin-center):Dot(axis)
+    if depth < 42 then return nil end
+    local lateralAxis = Vector3.new(-axis.Z,0,axis.X)
+    local lateral = (origin-center):Dot(lateralAxis)
+    local grounded = {}
+    for _, zone in ipairs(zones and zones:GetChildren() or {}) do
+        local ground = zone:FindFirstChild("Ground")
+        if not ground or not ground:IsA("BasePart") then continue end
+        local point = ground.Position + Vector3.new(0,ground.Size.Y/2+3,0)
+        local gain = depth - (point-center):Dot(axis)
+        local distance = horizontal(origin,point)
+        if gain >= 28 and gain <= CHECKPOINT_MAX and distance <= CHECKPOINT_MAX then
+            table.insert(grounded,{point=point,name=zone.Name.." ground",gain=gain})
+        end
+    end
+    table.sort(grounded,function(a,b) return a.gain>b.gain end)
+    -- If this portion of the forest has not streamed, try short inward goals
+    -- at the current lane and toward the center. Roblox must validate each leg.
+    local candidates = {}
+    for i=1,math.min(2,#grounded) do table.insert(candidates,grounded[i]) end
+    for _, stride in ipairs({135,82,42}) do
+        local nextDepth = math.max(14,depth-stride)
+        if depth-nextDepth < 24 then continue end
+        local lane = #candidates % 2 == 0 and lateral or lateral*0.5
+        local point = center+axis*nextDepth+lateralAxis*lane
+        if horizontal(origin,point)<=CHECKPOINT_MAX then
+            table.insert(candidates,{point=point,name="inward checkpoint",gain=depth-nextDepth})
+        end
+    end
+    -- When a leg stalls, skip the first old choice and try other loaded lanes.
+    if rotate and #candidates>1 then
+        local first = table.remove(candidates,1)
+        table.insert(candidates,first)
+    end
+    local best, goal, bestScore
+    for _, nextStop in ipairs(candidates) do
+        if not running() then return nil end
+        local route = candidate(nextStop.name,origin,{nextStop.point})
+        if route and route.distance<=CHECKPOINT_MAX*1.6 then
+            local score = route.distance + horizontal(nextStop.point,center)
+            if not bestScore or score<bestScore then best,goal,bestScore=route,nextStop.point,score end
+            if rotate then break end
+        end
+    end
+    return best,goal
+end
+
 local function runTest()
     print("[Return Test] STARTED | " .. (follow and "follow mode" or "read-only plan") .. " | waiting for carried fruit")
     local waitUntil = os.clock()+WAIT_FOR_FRUIT
@@ -201,38 +253,59 @@ local function runTest()
 
     if curtainClosed() then return "Curtain is closed. Test again while the forest entrance is open." end
     local depth = 18
-    for attempt=0,REPLAN_LIMIT do
-        if not stillCarrying() then break end
+    local stalls = 0
+    for leg=1,MAX_LEGS do
+        if not stillCarrying() or stalls>REPLAN_LIMIT then break end
         local origin = root.Position
-        local route, goal = plan(origin,center,axis,depth,math.max(1,human.WalkSpeed),attempt>0)
+        local target = center-axis*depth
+        local speed = math.max(1,human.WalkSpeed)
+        local route, goal, checkpoint
+        if horizontal(origin,target) > CHECKPOINT_TRIGGER then
+            route,goal = planCheckpoint(origin,center,axis,stalls>0)
+            checkpoint = route ~= nil
+        else
+            route,goal = plan(origin,center,axis,depth,speed,stalls>0)
+        end
+        if not route and horizontal(origin,target) <= CHECKPOINT_TRIGGER then
+            route,goal = planCheckpoint(origin,center,axis,stalls>0)
+            checkpoint = route ~= nil
+        end
         if not running() then return "Stopped" end
         if not route then
-            print("[Return Test] No route on attempt "..(attempt+1))
+            stalls += 1
+            print("[Return Test] No route on leg "..leg .. " | refreshing after streamed geometry settles")
+            if follow and stalls<=REPLAN_LIMIT then task.wait(1) end
             if not follow then return "No walkable route found" end
         elseif not follow then
             if not stillCarrying() then return "Carry or curtain state changed during planning" end
             if horizontal(origin,root.Position)>4 then return "Starting position changed. Stand still and rerun." end
-            local lines = {string.format("BEST | %s | %.1f studs | ~%.1fs | safe point %s",route.name,route.distance,route.distance/math.max(1,human.WalkSpeed),tostring(goal))}
+            local lines = {string.format("BEST | %s | %.1f studs | ~%.1fs | %s %s",route.name,route.distance,route.distance/speed,checkpoint and "first checkpoint" or "safe point",tostring(goal))}
             for i, step in ipairs(route.waypoints) do
                 table.insert(lines,string.format("%d | %s | %s",i,tostring(step.Position),tostring(step.Action)))
             end
             return table.concat(lines,"\n")
         else
-            print(string.format("[Return Test] Following %s | %.1f studs | attempt %d/%d",route.name,route.distance,attempt+1,REPLAN_LIMIT+1))
+            print(string.format("[Return Test] %s %d | %s | %.1f studs",checkpoint and "Checkpoint leg" or "Safe-zone leg",leg,route.name,route.distance))
             local reached, reason = walk(route)
             if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
-            if reached and safeSide(root.Position) then
+            if reached and checkpoint and (origin-root.Position):Dot(axis) >= 18 and not safeSide(root.Position) then
+                stalls = 0
+                task.wait(0.15) -- Allow nearby geometry to stream before the next leg.
+            elseif reached and safeSide(root.Position) then
                 print("[Return Test] Safe side reached. Checking delivery.")
                 local result = waitForDelivery()
                 if result ~= "Still carrying" then return result end
+                stalls += 1
                 if depth == 18 then
                     depth = 34
                     print("[Return Test] Still carrying. Checking the deeper lobby waypoint.")
                 end
             elseif not reached then
+                stalls += 1
                 print("[Return Test] Replan | "..reason)
             else
-                print("[Return Test] Route ended outside the return corridor. Replanning.")
+                stalls += 1
+                print("[Return Test] Route ended without enough inward progress. Replanning.")
             end
         end
     end
