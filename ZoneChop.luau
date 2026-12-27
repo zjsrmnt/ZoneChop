@@ -133,8 +133,6 @@ local STATE = {
 if runner then runner.onCleanup(stopRun) end
 
 local settings = {Enabled = true, Collect = true, Place = true, Hatch = true, Sell = false, Market = false, AutoRejoin = true, FruitFarm = true, FruitPriority = true, FruitZones = {}, FruitMarket = false, MarketFruitNames = {}, MutationHunter = false, HunterHop = true, ProtectHunterFruit = true}
-settings.Puddles = false
-settings.PuddlesFilters = false
 local function wholePoints(value)
     return type(value) == "number" and value == value and value >= 0 and value <= 1000000000000 and value % 1 == 0
 end
@@ -271,8 +269,6 @@ local function setSetting(key, value)
 end
 local state = {Settings = settings, Status = "Starting", Collected = 0, CollectedWhileGrowing = 0, Placed = 0, Hatched = 0, Sold = 0, Listed = 0}
 state.Revision = REVISION
-state.PuddlesPhase = false
-state.PuddlesStatus = "Puddles farming off"
 state.RunId = runId
 state.FruitPhase = false
 state.FruitTarget = nil :: {[string]: any}?
@@ -335,7 +331,6 @@ do
         if changed then
             state.FruitRunRequested = true
             state.HunterLocatedTarget = nil
-            if state.Puddles then state.Puddles.NextScan = 0 end
         end
         if state.refreshAccess then state.refreshAccess() end
     end
@@ -608,8 +603,6 @@ local window
 local console
 local fruitConsole
 local hunterConsole
-local puddlesConsole
-local puddlesPriority = function() return false end
 local function hunterStatus(message) STATE.report("HunterStatus",hunterConsole,message) end
 local function status(message) STATE.report("Status",console,message) end
 function STATE.trainMessage(text) STATE.report("TrainStatus",state.TrainConsole,text,true) end
@@ -1019,11 +1012,6 @@ local uiOk, uiError = pcall(function()
     end})
     hunterTab:CreateSection({name = "Scan activity", collapsible = false, forgetState = true})
     hunterConsole = hunterTab:CreateConsole({name = "Hunter status", text = "Continuous hunter: FOUND / NONE OBSERVED / SCAN INCOMPLETE. Only Glitched, Divine, Nebula and Astral.", height = 160, follow = true, maxLines = 20})
-    local puddlesTab = window:CreateTab({name = "Puddles Event"})
-    puddlesTab:CreateSection({name = "Event rules", collapsible = false, forgetState = true})
-    toggles.Puddles = puddlesTab:CreateToggle({name = "Chop snowy trees only", description = "While the event is open, chop snowy trees starting with the highest zone your Force allows.", value = settings.Puddles, forgetState = true, callback = function(v) setSetting("Puddles", v) end})
-    toggles.PuddlesFilters = puddlesTab:CreateToggle({name = "Apply zone mutation and Giant filters", description = "Require the same mutation and Giant settings you use in each zone.", value = settings.PuddlesFilters, forgetState = true, callback = function(v) setSetting("PuddlesFilters", v) end})
-    puddlesConsole = puddlesTab:CreateConsole({name = "Puddles status", text = "Chop only mode is off", height = 100, follow = true, maxLines = 12})
     local snipeTab = window:CreateTab({name = "Market Snipe"})
     snipeTab:CreateSection({name = "Buying and price limits", collapsible = false, forgetState = true})
     toggles.SnipeEnabled = snipeTab:CreateToggle({name = "Automatically buy matching fruit", description = "Buy only eligible listings within an enabled target’s price limit.", value = settings.SnipeEnabled, forgetState = true, callback = function(v)
@@ -1277,7 +1265,7 @@ local function walkSegment(destination, stillNeeded, forcePath)
     local _, humanoid, root = characterParts()
     if not humanoid or not root or humanoid.Health <= 0 then return false end
     local function needed()
-        return root.Parent == player.Character and humanoid.Health > 0 and active() and stillNeeded() and (state.FruitPhase or state.PuddlesPhase or not urgentFruitAvailable())
+        return root.Parent == player.Character and humanoid.Health > 0 and active() and stillNeeded() and (state.FruitPhase or not urgentFruitAvailable())
     end
     local function stopWalking()
         humanoid:MoveTo(root.Position)
@@ -1804,7 +1792,7 @@ local function sellOtherPets(plot)
             return true
         end
     end
-    if not active() or not settings.Sell or settings.AutoTrain or puddlesPriority() or not STATE.ownsBase(plot) then return true end
+    if not active() or not settings.Sell or settings.AutoTrain or not STATE.ownsBase(plot) then return true end
     local _, _, currentRoot = characterParts()
     if currentRoot then humanoid:MoveTo(currentRoot.Position) end
     -- Send only explicitly selected non-Bunny IDs; never use the remote's All option.
@@ -2128,7 +2116,7 @@ local function effectiveFruitZones()
 end
 
 local function fruitAllowed(index)
-    if not active() or puddlesPriority() or not Trees.Zones[index] then return false end
+    if not active() or not Trees.Zones[index] then return false end
     if settings.MutationHunter and not settings.AutoTrain then return true end
     return (settings.MutationHunter or settings.FruitFarm or settings.FruitPriority)
         and table.find(settings.FruitZones, index) ~= nil
@@ -2140,7 +2128,7 @@ local function priorityMutation(target)
 end
 
 local function fruitTargetAllowed(target, index)
-    if settings.FruitPriority and active() and not puddlesPriority() and Trees.Zones[index] and priorityMutation(target) then return true end
+    if settings.FruitPriority and active() and Trees.Zones[index] and priorityMutation(target) then return true end
     if settings.MutationHunter then return fruitAllowed(index) and isRareFruit(target) end
     return fruitAllowed(index) and (settings.FruitFarm or (settings.FruitPriority and isRareFruit(target)))
 end
@@ -2215,7 +2203,7 @@ task.spawn(function()
     hostSetthreadidentity(8)
     local requestedReset = {}
     while STATE.alive() do
-        if active() and not puddlesPriority() and (settings.FruitFarm or settings.FruitPriority or settings.MutationHunter) then
+        if active() and (settings.FruitFarm or settings.FruitPriority or settings.MutationHunter) then
             local scanned, scanError = pcall(function()
             local scanZones = effectiveFruitZones()
             if settings.FruitPriority then
@@ -2233,7 +2221,7 @@ task.spawn(function()
             end
             local visited = 0
             for _, index in ipairs(scanZones) do
-                if not active() or puddlesPriority() then break end
+                if not active() then break end
                 if not settings.FruitPriority and not fruitAllowed(index) then continue end
                 local point = zoneStreamPoint(index)
                 if point then
@@ -3245,7 +3233,7 @@ local readyFruitTarget
 local nextMutationScan = 0
 local mutationTargets = {}
 local function urgentMutationTarget()
-    if not active() or puddlesPriority() or not settings.FruitPriority
+    if not active() or not settings.FruitPriority
         or TreeModule:GetAttribute("CurtainClosed") == true or securedFruitCount() >= Config.InventoryMax.Fruits then return nil end
     if os.clock() >= nextMutationScan then
         nextMutationScan = os.clock() + 0.2
@@ -3270,7 +3258,7 @@ local function retrieveFruitDrop(plot, drop, index, fromChop, sourceId)
     local fruit, mutation = drop:GetAttribute("Fruit"), drop:GetAttribute("Mutation")
     local function carrying() return player:GetAttribute("CarriedFruit") ~= nil end
     local function pending()
-        return not puddlesPriority() and not carrying() and drop.Parent ~= nil
+        return not carrying() and drop.Parent ~= nil
             and drop:GetAttribute("FruitUid") == uid and fruitTargetAllowed(drop,index) and STATE.canChop(drop,index)
     end
     local function deliver()
@@ -3343,7 +3331,7 @@ function STATE.collectAfterChop(plot, index, origin, id, before)
     local deadline = os.clock() + (Trees.FallSeconds or 0) + 8
     local fallbackAt = os.clock()+0.45
     status("Waiting for " .. Trees.Zones[index].Fruit .. " from Zone " .. index)
-    while active() and not puddlesPriority() and (fruitAllowed(index) or settings.FruitPriority) and TreeModule:GetAttribute("CurtainClosed") ~= true and os.clock() < deadline do
+    while active() and (fruitAllowed(index) or settings.FruitPriority) and TreeModule:GetAttribute("CurtainClosed") ~= true and os.clock() < deadline do
         if player:GetAttribute("CarriedFruit") ~= nil then
             return bringFruitHome()
         end
@@ -3396,11 +3384,9 @@ function STATE.cutTree(tree,index,axe,humanoid,root,needed,seconds,fruitRoute)
     if not approach(spot) then return "path blocked" end
     if (root.Position-origin).Magnitude > Trees.Reach and not approach(spot-delta.Unit*3) then return "out of range" end
     local seen = {}
-    if not puddlesPriority() then
-        local folder = workspace:FindFirstChild("GroundFruits")
-        if folder then
-            for _,drop in ipairs(folder:GetChildren()) do seen[drop]=drop:GetAttribute("FruitUid") or false end
-        end
+    local folder = workspace:FindFirstChild("GroundFruits")
+    if folder then
+        for _,drop in ipairs(folder:GetChildren()) do seen[drop]=drop:GetAttribute("FruitUid") or false end
     end
     local health, lastHit, deadline = tree:GetAttribute("Health"), os.clock(), os.clock()+seconds
     if type(health)~="number" or health<=0 then return "changed" end
@@ -3455,220 +3441,6 @@ local function chopFruitTree(plot, tree, index)
     return true
 end
 
-local puddles = {NextScan = 0, Retries = setmetatable({}, {__mode = "k"})}
-do
-    local shared = game.ReplicatedStorage:FindFirstChild("Shared")
-    local module = shared and shared:FindFirstChild("Snowman")
-    local ok, value = pcall(function() return module and require(module) end)
-    if ok and type(value) == "table" then puddles.Config = value end
-end
-function puddles.current()
-    if not active() or not settings.Puddles then return {Kind = "Off"} end
-    local shared = game.ReplicatedStorage
-    local ends = shared:GetAttribute("SnowmanEnds") or (puddles.Config and puddles.Config.Ends)
-    if shared:GetAttribute("SnowmanOpen")==nil and type(ends)~="number" then return {Kind="Loading"} end
-    if shared:GetAttribute("SnowmanOpen") == false or (type(ends) == "number" and workspace:GetServerTimeNow() >= ends)
-        or (player:GetAttribute("TutorialStep") and player:GetAttribute("TutorialStep") ~= 0) then return {Kind = "Waiting"} end
-    return {Kind = "Farm", Snow = player:GetAttribute("Snow") or 0}
-end
-puddlesPriority = function() return puddles.current().Kind == "Farm" end
-function puddles.message(text)
-    STATE.report("PuddlesStatus",puddlesConsole,text,true)
-end
-
-function puddles.snowKind(tree, base)
-    local flag = tree:GetAttribute("Snowy")
-    local tag = tostring(flag):lower()
-    if tag == "glow" or tag == "glowing" then return "Glow" end
-    if flag == true or tag == "snow" or tag == "snowy" or tag == "true" or tag == "1"
-        or tree:GetAttribute("HasSnow") == true or tree:GetAttribute("SnowCovered") == true then return "Snow" end
-    if flag == false or tag == "none" or tag == "false" or tag == "0" then return nil end
-    -- Look for visible snow on the tree itself, never on the ground or adjacent scenery.
-    local caps, leaves = {}, {}
-    for _, part in ipairs(tree:GetDescendants()) do
-        if part ~= base and part:IsA("BasePart") and part.Transparency < 0.65
-            and part.LocalTransparencyModifier < 0.65 and part.Position.Y > base.Position.Y then
-            local name = part.Name:lower()
-            if part.Material == Enum.Material.Snow or name=="snow" or name=="snowcap" or name=="snowlayer"
-                or (part.Parent ~= tree and part.Parent and part.Parent.Name:lower()=="snow") then return "Snow" end
-            local c, size = part.Color, part.Size
-            local low, high = math.min(c.R,c.G,c.B), math.max(c.R,c.G,c.B)
-            if low >= 0.8 and high - low <= 0.15 and size.Y <= math.min(size.X,size.Z)
-                and not name:find("fruit", 1, true) then
-                table.insert(caps, part)
-            elseif c.G > c.R * 1.12 and c.G > c.B * 1.06 then
-                table.insert(leaves, part)
-            end
-        end
-    end
-    for _, cap in ipairs(caps) do
-        for _, leaf in ipairs(leaves) do
-            local d = cap.Position - leaf.Position
-            local gap = d.Y - (cap.Size.Y + leaf.Size.Y) * 0.5
-            if d.Y > 0 and gap >= -cap.Size.Y and gap <= 0.65
-                and math.abs(d.X) <= leaf.Size.X * 0.5 and math.abs(d.Z) <= leaf.Size.Z * 0.5
-                and cap.Size.X * cap.Size.Z >= leaf.Size.X * leaf.Size.Z * 0.3 then return "Cap" end
-        end
-    end
-    return nil
-end
-
-puddles.snowCache=setmetatable({}, {__mode="k"})
-function puddles.classify(tree,base)
-    local id,marker = tree:GetAttribute("TreeId"), tree:GetAttribute("Snowy")
-    local entry=puddles.snowCache[tree]
-    if entry and entry.id==id and entry.marker==marker and entry.expires>os.clock() then return entry.kind end
-    local kind=puddles.snowKind(tree,base)
-    puddles.snowCache[tree]={id=id,marker=marker,kind=kind,expires=os.clock()+0.35}
-    return kind
-end
-function puddles.treeAvailable(tree, index, id)
-    if not tree or not tree.Parent or not Trees.Zones[index] then return false end
-    local base = forestTrunk(tree)
-    if not base or (id and tree:GetAttribute("TreeId") ~= id) then return false end
-    if (tree:GetAttribute("Health") or 0) <= 0 then return false end
-    local kind = puddles.classify(tree, base)
-    if not kind then return false end
-    if TreeModule:GetAttribute("CurtainClosed") == true then return false, "forest closed" end
-    if not STATE.zoneStrength(index) then return false, "needs more strength" end
-    if settings.AutoTrain and not table.find(settings.FruitZones,index) then return false end
-    if (settings.PuddlesFilters or settings.AutoTrain) and not STATE.canChop(tree, index) then return false, "zone filter" end
-    if os.clock() < (puddles.Retries[tree] or 0) then return false, "retry pending" end
-    return true, kind
-end
-
-function puddles.findTree(loadedOnly)
-    puddles.Scan = "Waiting for character or tree zones"
-    puddles.complete=false
-    local _, humanoid, root = characterParts()
-    if not root or not humanoid then return nil end
-    local zones = workspace:FindFirstChild("Lobby") and workspace.Lobby:FindFirstChild("TreeZones")
-    if not zones then return nil end
-    local reason
-    local scanned, eligible = 0, 0
-    local complete=true
-    if not fruitAxe() then puddles.Scan="Waiting for axe";return nil end
-    for index = #Trees.Zones, 1, -1 do
-        if puddles.current().Kind ~= "Farm" or state.HunterTeleporting then return nil end
-        if not STATE.zoneStrength(index) or (settings.AutoTrain and not table.find(settings.FruitZones,index)) then continue end
-        eligible += 1
-        local zone = zones:FindFirstChild("Zone" .. index)
-        local folder = zone and zone:FindFirstChild("Trees")
-        if not loadedOnly and workspace.StreamingEnabled and not STATE.observedZone(zone) then
-            local point = zoneStreamPoint(index)
-            if point then
-                puddles.message("Checking Zone " .. index .. " for snow")
-                local ok=requestArea(point)
-                for _=1,5 do
-                    task.wait(0.1)
-                    if puddles.current().Kind~="Farm" or state.HunterTeleporting then return nil end
-                    zone=zones:FindFirstChild("Zone"..index)
-                    folder=zone and zone:FindFirstChild("Trees")
-                    if ok and STATE.observedZone(zone) then break end
-                end
-                if not ok then complete=false end
-            end
-        end
-        if not STATE.observedZone(zone) then
-            complete = false
-            if not loadedOnly then puddles.Scan="Waiting for Zone "..index;return nil end
-            -- A zone that is still streaming does not hold up training or a loaded target.
-            continue
-        end
-        if folder and STATE.zoneStrength(index) then
-            local best
-            for _, tree in ipairs(folder:GetChildren()) do
-                if not tree:IsA("Model") then continue end
-                scanned += 1
-                local ready, kind = puddles.treeAvailable(tree, index)
-                if kind=="retry pending" or kind=="forest closed" then complete=false end
-                if kind and not ready then reason = "Zone " .. index .. " | " .. kind end
-                if ready then
-                    local rates = puddles.Config and puddles.Config.Trees or {}
-                    local reward = (kind == "Glow" and rates.GlowSnow or rates.Snow) or 1
-                    local distance = (tree.TrunkBase.Position - root.Position).Magnitude
-                    local score = (distance / math.max(humanoid.WalkSpeed, 1) + Trees.HitCooldown) / math.max(reward, 1)
-                    if not best or score < best.Score then best = {Tree = tree, Index = index, Id = tree:GetAttribute("TreeId"), Score = score, Reward = reward, Kind = kind} end
-                end
-            end
-            if best then return best end
-        end
-    end
-    puddles.complete=complete
-    puddles.Scan = eligible == 0 and "No zones available at current Force"
-        or reason or ("Scanned " .. scanned .. " trees | No live snow trees found")
-    return nil
-end
-
-function puddles.chop(plot, entry)
-    local tree, index, id = entry.Tree, entry.Index, entry.Id
-    local needed = function() return puddles.current().Kind == "Farm" and puddles.treeAvailable(tree, index, id) and not state.HunterTeleporting end
-    local _, humanoid, root = characterParts()
-    local axe = fruitAxe()
-    if not root or not humanoid or not axe then puddles.message("Waiting for a living character and axe");return false end
-    local function retry(reason)
-        puddles.Retries[tree] = os.clock() + 6
-        puddles.message("Zone " .. index .. " | " .. reason)
-        return true
-    end
-    local entrance = workspace.Lobby:FindFirstChild("ForestCurtain")
-    local route = entrance and approachForest or leavePlot
-    if not route(plot, needed) then return retry("Cannot reach forest") end
-    local before=player:GetAttribute("Snow") or 0
-    puddles.message("Chopping snow tree in Zone "..index)
-    local outcome=STATE.cutTree(tree,index,axe,humanoid,root,needed,30)
-    local after=player:GetAttribute("Snow") or 0
-    if outcome=="unconfirmed" and after>before then outcome="cut" end
-    state.PuddlesLastChop={Zone=index,TreeId=id,SnowBefore=before,SnowAfter=after,At=workspace:GetServerTimeNow(),Result=outcome}
-    if outcome~="cut" then return retry(outcome) end
-    return true
-end
-function puddles.step(plot, selected)
-    local plan = puddles.current()
-    if plan.Kind ~= "Farm" then puddles.complete=false;return false end
-    if state.HunterTeleporting then return true end
-    state.PuddlesPhase = true
-    local ok, consumed = pcall(function()
-
-        if not selected and os.clock() < puddles.NextScan then return false end
-        puddles.complete=false
-        local target = selected or puddles.findTree()
-        if target then return puddles.chop(plot, target) end
-        if not puddles.complete then return false end
-        puddles.NextScan = os.clock() + 1
-        puddles.message("Snow " .. plan.Snow .. " | " .. puddles.Scan)
-        return false
-    end)
-    state.PuddlesPhase = false
-    if not ok then puddles.complete=false;puddles.NextScan=os.clock()+3;puddles.message("Event retry: "..tostring(consumed));return false end
-    return consumed
-end
-state.Puddles = puddles
-task.spawn(function()
-    while STATE.alive() do
-        local plan = puddles.current()
-        state.PuddlesProgress = plan
-        if plan.Kind == "Farm" and settings.AutoTrain and workspace.StreamingEnabled and not state.PuddlesPhase then
-            local zones = table.clone(settings.FruitZones)
-            table.sort(zones, function(a,b) return a>b end)
-            for _,index in ipairs(zones) do
-                if not active() or not settings.AutoTrain or not puddlesPriority() or state.PuddlesPhase then break end
-                if STATE.zoneStrength(index) then
-                    local point = zoneStreamPoint(index)
-                    if point then requestArea(point) end
-                end
-            end
-        end
-        if not state.PuddlesPhase then
-            if plan.Kind == "Off" then puddles.message("Chop only mode is off")
-            elseif plan.Kind == "Loading" then puddles.message("Waiting for event information")
-            elseif plan.Kind == "Waiting" then puddles.message("Waiting for event or tutorial completion")
-            end
-        end
-        task.wait(1)
-    end
-end)
-
 readyFruitTarget = function(entries, mutationsOnly)
     local _, human, root = characterParts()
     if not human or human.Health <= 0 or not root then return nil end
@@ -3690,7 +3462,7 @@ end
 
 local function farmFruitPass(plot, dropsOnly, initial)
     local previousTarget = initial
-    while active() and not puddlesPriority() and (settings.FruitFarm or settings.FruitPriority or settings.MutationHunter) and TreeModule:GetAttribute("CurtainClosed") ~= true do
+    while active() and (settings.FruitFarm or settings.FruitPriority or settings.MutationHunter) and TreeModule:GetAttribute("CurtainClosed") ~= true do
         if settings.MutationHunter and state.HunterGoalSecured then break end
         if securedFruitCount() >= Config.InventoryMax.Fruits then
             status("Fruit bag full")
@@ -3729,7 +3501,6 @@ end
 -- Only a target ready for immediate dispatch can interrupt training.
 function STATE.farmTarget()
     if TreeModule:GetAttribute("CurtainClosed") == true then return nil end
-    if puddlesPriority() then return puddles.findTree(true) end
     local priority = urgentMutationTarget()
     if priority then return priority, {priority} end
     if not (settings.FruitFarm or settings.FruitPriority or settings.MutationHunter) then return nil end
@@ -3790,11 +3561,7 @@ function STATE.trainOrChop(plot)
             end
         end
         STATE.trainMessage("Chopping target in Zone " .. target.Index)
-        if puddlesPriority() then
-            puddles.step(plot, target)
-        else
-            STATE.runFruit(plot, false, entries)
-        end
+        STATE.runFruit(plot, false, entries)
         return
     end
 
@@ -3872,7 +3639,7 @@ do
         if not active() then return "main automation is off" end
         if not settings.AutoTrain then return "Auto Train is off" end
         if state.TrainBlocked then return "a chopping target is ready" end
-        if state.TrainTravel or state.FruitPhase or state.FruitRouteActive or state.PuddlesPhase
+        if state.TrainTravel or state.FruitPhase or state.FruitRouteActive
             or state.HunterTeleporting or player:GetAttribute("CarriedFruit") ~= nil then
             return "travel or fruit work is active"
         end
@@ -4115,7 +3882,6 @@ task.spawn(function()
             local message
             if not settings.Enabled then message = "Paused: turn on Run All Automation in Egg cycle."
             elseif settings.AutoTrain then message = state.TrainStatus or "Auto Train"
-            elseif puddlesPriority() then message = state.PuddlesStatus
             elseif settings.MutationHunter then message = state.HunterStatus
             elseif not settings.FruitFarm and not settings.FruitPriority then message = "Fruit collection is off."
             elseif #settings.FruitZones == 0 then message = "Choose zones in Zones And Fruits To Farm."
@@ -4146,7 +3912,7 @@ end)
 
 local function collect(plot, stopAt)
     local function canCollect()
-        return settings.Collect and not settings.AutoTrain and not puddlesPriority() and STATE.ownsBase(plot) and active() and not eggBagFull()
+        return settings.Collect and not settings.AutoTrain and STATE.ownsBase(plot) and active() and not eggBagFull()
             and not urgentFruitAvailable()
             and (not stopAt or workspace:GetServerTimeNow() + 0.4 < stopAt)
     end
@@ -4228,7 +3994,7 @@ local function place(plot)
     status("Putting Moss Egg in pen")
     humanoid:EquipTool(tool)
     task.wait(0.2)
-    if not active() or not settings.Place or settings.AutoTrain or puddlesPriority() or not STATE.ownsBase(plot)
+    if not active() or not settings.Place or settings.AutoTrain or not STATE.ownsBase(plot)
         or root.Parent ~= player.Character or tool.Parent ~= player.Character or not cycleTool(tool)
         or tool:GetAttribute("EggId") ~= eggId or not Zones.isInPen(plot,root.Position) then return false end
     tool:Activate()
@@ -4285,7 +4051,7 @@ local function hatchReady(plot)
     local pending = {}
     state.LastHatchBatch = {Requested = #batch, Confirmed = 0, At = workspace:GetServerTimeNow(), Ids = table.clone(batch)}
     for index, id in ipairs(batch) do
-        if not active() or not settings.Hatch or settings.AutoTrain or puddlesPriority() or not STATE.ownsBase(plot)
+        if not active() or not settings.Hatch or settings.AutoTrain or not STATE.ownsBase(plot)
             or petInventoryFull() then break end
         local valid=false
         for _,egg in ipairs(penEggs()) do
@@ -4322,7 +4088,7 @@ end
 
 local function hunterHopSafe()
     return active() and not settings.AutoTrain and settings.MutationHunter and settings.HunterHop and not state.HunterGoalSecured
-        and not state.FruitPhase and not state.PuddlesPhase and not puddlesPriority() and not state.MarketBusy and not state.SaleUncertain and not next(snipeLedger.Pending) and not state.Selling and not placingBatch and not state.HatchOperationActive and not state.SnipeBuying
+        and not state.FruitPhase and not state.MarketBusy and not state.SaleUncertain and not next(snipeLedger.Pending) and not state.Selling and not placingBatch and not state.HatchOperationActive and not state.SnipeBuying
         and player:GetAttribute("CarriedFruit") == nil and player:GetAttribute("CarriedGift") == nil
         and securedFruitCount() < Config.InventoryMax.Fruits
         and not (settings.Hatch and not petInventoryFull() and cyclePenPending())
@@ -4466,9 +4232,8 @@ task.spawn(function()
                     state.FruitPhase = false
                     return
                 end
-                if puddlesPriority() and not settings.AutoTrain then puddles.step(plot);return end
                 if settings.AutoTrain then
-                    if settings.MutationHunter and state.HunterGoalSecured and not puddlesPriority() then finishMutationHunt() end
+                    if settings.MutationHunter and state.HunterGoalSecured then finishMutationHunt() end
                     STATE.trainOrChop(plot)
                     return
                 end
@@ -4479,8 +4244,8 @@ task.spawn(function()
                 end
                 if hatchReady(plot) then return end
 
-                if not puddlesPriority() and mutationHunterStep(plot) then return end
-                if not puddlesPriority() and fruitRunDue() then
+                if mutationHunterStep(plot) then return end
+                if fruitRunDue() then
                     local reset = TreeModule:GetAttribute("CurtainOpenAt")
                     local dropsOnly = state.FruitDropOnly
                     local completed = STATE.runFruit(plot,dropsOnly)
@@ -4505,7 +4270,7 @@ task.spawn(function()
                     -- Gather a pen-sized batch before walking from the incubator to the pen.
                     if settings.Collect then
                         for _ = 1, freeSlots do
-                            if not active() or settings.AutoTrain or puddlesPriority() or not settings.Collect or mossCount() >= freeSlots then break end
+                            if not active() or settings.AutoTrain or not settings.Collect or mossCount() >= freeSlots then break end
                             if not collect(plot) then break end
                             task.wait()
                         end
@@ -4533,7 +4298,7 @@ task.spawn(function()
                         end
                     end
                     if settings.Collect and not eggBagFull() and readyAt > workspace:GetServerTimeNow() + 0.4 then
-                        while active() and not settings.AutoTrain and not puddlesPriority() and settings.Collect and not state.HatchOperationActive and not eggBagFull()
+                        while active() and not settings.AutoTrain and settings.Collect and not state.HatchOperationActive and not eggBagFull()
                             and not urgentFruitAvailable()
                             and workspace:GetServerTimeNow() + 0.4 < readyAt do
                             if not collect(plot, readyAt) then break end
@@ -4550,7 +4315,6 @@ task.spawn(function()
             state.HatchOperationActive = false
             state.Selling = false
             state.FruitPhase = false
-            state.PuddlesPhase = false
             if not ok then
                 if settings.AutoTrain then STATE.trainMessage("Training error: " .. tostring(err)) end
                 status("Error: " .. tostring(err))
