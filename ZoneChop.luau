@@ -664,10 +664,53 @@ local uiOk, uiError = pcall(function()
     assert(STATE.uiDigest(menuSource) == "4af75ef2a420b48af786c44cf52f2c200dbf613142030dbea16a40365e6026bf",
         "Menu build changed. Review its version before updating the pin.")
     local Rayfield = assert(loadstring(menuSource))()
-    window = Rayfield:CreateWindow({name = "Moss Egg Auto", subtitle = "Chop a Tree and Grow an Egg", sidebarLayout = true})
+    -- Reuse Rayfield's theme roles for the stock controls and the custom rows.
+    local palette = {
+        canvas = Color3.fromRGB(23, 25, 27),
+        surface = Color3.fromRGB(33, 37, 40),
+        raised = Color3.fromRGB(45, 50, 54),
+        border = Color3.fromRGB(62, 69, 73),
+        hover = Color3.fromRGB(88, 100, 103),
+        ink = Color3.fromRGB(241, 241, 236),
+        muted = Color3.fromRGB(181, 188, 187),
+        accent = Color3.fromRGB(153, 201, 179),
+        accentBorder = Color3.fromRGB(180, 218, 200),
+        accentInk = Color3.fromRGB(23, 41, 34),
+        enabled = Color3.fromRGB(50, 93, 75),
+    }
+    window = Rayfield:CreateWindow({
+        name = "ZoneChop",
+        subtitle = "Chop a Tree and Grow an Egg",
+        sidebarLayout = true,
+        theme = {
+            WindowColor = palette.canvas,
+            ContentColor = palette.ink,
+            PlaceholderColor = palette.muted,
+            CornerRoundness = UDim.new(0, 10),
+            SurfaceStroke = palette.border,
+            ElementGradient = palette.surface,
+            ElementStroke = palette.border,
+            ElementStrokeGradient = palette.border,
+            ElementStrokeHover = palette.hover,
+            TabBackground = palette.raised,
+            TabStroke = palette.border,
+            StatBackground = palette.canvas,
+            AccentColor = palette.accent,
+            AccentStroke = palette.accentBorder,
+            ToggleKnobOff = palette.muted,
+            DropdownHighlight = palette.accent,
+            SliderBackground = palette.raised,
+            SliderBackgroundHover = palette.hover,
+            SliderProgress = palette.accent,
+            NeutralButton = palette.raised,
+            NeutralButtonHover = palette.hover,
+            NeutralButtonStroke = palette.border,
+        },
+    })
     local cycleTab = window:CreateTab({name = "Egg cycle"})
     local toggles = {}
-    toggles.Enabled = cycleTab:CreateToggle({name = "Run All Automation", description = "Main switch for the Bunny cycle, fruit collection and market listings", value = settings.Enabled, forgetState = true, callback = function(v)
+    cycleTab:CreateSection({name = "Automation", collapsible = false, forgetState = true})
+    toggles.Enabled = cycleTab:CreateToggle({name = "Run All Automation", description = "Pause or resume the enabled automation features.", value = settings.Enabled, forgetState = true, callback = function(v)
         setSetting("Enabled", v)
         if not v then
             local character = player.Character
@@ -677,40 +720,47 @@ local uiOk, uiError = pcall(function()
             status("Paused")
         end
     end})
-    toggles.Collect = cycleTab:CreateToggle({name = "Take Normal Eggs From My Incubator", description = "Takes ordinary non-giant eggs, from the Moss cycle only; preserves unrelated eggs already in your bag", value = settings.Collect, forgetState = true, callback = function(v) setSetting("Collect", v) end})
-    toggles.Place = cycleTab:CreateToggle({name = "Fill Pen With Moss Egg Batch", value = settings.Place, forgetState = true, callback = function(v) setSetting("Place", v) end})
-    toggles.Hatch = cycleTab:CreateToggle({name = "Hatch Moss Egg Batch Together", value = settings.Hatch, forgetState = true, callback = function(v) setSetting("Hatch", v) end})
-    console = cycleTab:CreateConsole({name = "Status", text = "Starting", height = 120, follow = true, maxLines = 35})
+    cycleTab:CreateSection({name = "Collect and hatch", collapsible = false, forgetState = true})
+    toggles.Collect = cycleTab:CreateToggle({name = "Collect normal Moss Eggs", description = "Collects normal Moss Eggs from your own incubator.", value = settings.Collect, forgetState = true, callback = function(v) setSetting("Collect", v) end})
+    toggles.Place = cycleTab:CreateToggle({name = "Fill pen with Moss Eggs", description = "Place collected Moss Eggs into open pen slots.", value = settings.Place, forgetState = true, callback = function(v) setSetting("Place", v) end})
+    toggles.Hatch = cycleTab:CreateToggle({name = "Hatch ready Moss Eggs", description = "Hatch the batch once the eggs are ready.", value = settings.Hatch, forgetState = true, callback = function(v) setSetting("Hatch", v) end})
+    cycleTab:CreateSection({name = "Activity", collapsible = false, forgetState = true})
+    console = cycleTab:CreateConsole({name = "Egg cycle status", text = "Starting", height = 120, follow = true, maxLines = 35})
     do
         local train = window:CreateTab({name = "Auto Train"})
-        toggles.AutoTrain = train:CreateToggle({name = "Auto Train", description = "Walk to your own training area whenever there is no ready target tree. Leave only to chop a ready target. Egg runs, pet sales and hunter hops pause. Market workers stay independent.", value = settings.AutoTrain, forgetState = true, callback = function(v)
+        train:CreateSection({name = "Training routine", collapsible = false, forgetState = true})
+        toggles.AutoTrain = train:CreateToggle({name = "Auto Train", description = "Train at your base between chopping trips. Egg runs, pet sales, and server hopping pause.", value = settings.AutoTrain, forgetState = true, callback = function(v)
             setSetting("AutoTrain", v)
             state.NextTrainCheck = nil
             STATE.resetTraining()
             STATE.trainMessage(v and "Checking for trees" or "Training off")
         end})
-        train:CreateButton({name = "Log visible training bubbles", callback = function()
+        train:CreateSection({name = "Diagnostics and status", collapsible = false, forgetState = true})
+        train:CreateButton({name = "Log visible training bubbles", description = "Write a short diagnostic report to the console.", callback = function()
             state.BubbleLogUntil = os.clock() + 15
             state.BubbleLogSeen = {}
             print("[ZoneChop] Collecting training bubble information for 15 seconds.")
         end})
-        state.TrainingBubbleConsole = train:CreateConsole({name = "Free training bubbles", text = "Background activation for training bubbles. Skips x50, x1000 and x10000.", height = 70})
+        state.TrainingBubbleConsole = train:CreateConsole({name = "Training bubble status", text = "Background activation for training bubbles. Skips x50, x1000 and x10000.", height = 70})
         state.TrainConsole = train:CreateConsole({name = "Training status", text = "Detects the Training sign and nearby stump automatically.", height = 88})
     end
     local fruitTab = window:CreateTab({name = "Fruit Farm & Zones"})
-    toggles.FruitFarm = fruitTab:CreateToggle({name = "Chop And Collect On Tree Reset", description = "Uses the zone checklists below to chop and collect matching fruit. Chopping requires enough Force.", value = settings.FruitFarm, forgetState = true, callback = function(v) setSetting("FruitFarm", v) end})
-    toggles.FruitPriority = fruitTab:CreateToggle({name = "Prioritize Checked Mutations Across All Zones", description = "Scans distant zones and interrupts lower-priority work for mutations checked in each zone.", value = settings.FruitPriority, forgetState = true, callback = function(v) setSetting("FruitPriority", v) end})
+    fruitTab:CreateSection({name = "Farming behavior", collapsible = false, forgetState = true})
+    toggles.FruitFarm = fruitTab:CreateToggle({name = "Chop and collect on tree reset", description = "After a tree reset, chop and collect fruit that matches its zone checklist.", value = settings.FruitFarm, forgetState = true, callback = function(v) setSetting("FruitFarm", v) end})
+    toggles.FruitPriority = fruitTab:CreateToggle({name = "Prioritize checked mutations", description = "Scan distant zones for checked mutations and prioritize eligible matches.", value = settings.FruitPriority, forgetState = true, callback = function(v) setSetting("FruitPriority", v) end})
+    fruitTab:CreateSection({name = "Zone selection", collapsible = false, forgetState = true})
     local chosenLabels = {}
     for _, index in ipairs(settings.FruitZones) do table.insert(chosenLabels, labelByZone[index]) end
-    state.FruitZoneControl = fruitTab:CreateDropdown({name = "Zones And Fruits To Farm", options = zoneOptions, multiSelect = true, value = chosenLabels, forgetState = true, callback = function(labels)
+    state.FruitZoneControl = fruitTab:CreateDropdown({name = "Zones to farm", description = "Select the zones for regular chopping and collection.", options = zoneOptions, multiSelect = true, value = chosenLabels, forgetState = true, callback = function(labels)
         local selected = {}
         for _, label in ipairs(labels) do if zoneByLabel[label] then table.insert(selected, zoneByLabel[label]) end end
         table.sort(selected)
         setSetting("FruitZones", selected)
         state.FruitRunRequested = true
     end})
-    fruitTab:CreateButton({name = "Run Chosen Zones Now", callback = function() state.FruitRunRequested = true end})
-    fruitConsole = fruitTab:CreateConsole({name = "Fruit Watch Status", text = "Checking selected zones", height = 90, follow = true, maxLines = 8})
+    fruitTab:CreateButton({name = "Run selected zones now", description = "Request a run through the selected zones.", callback = function() state.FruitRunRequested = true end})
+    fruitTab:CreateSection({name = "Activity and strength", collapsible = false, forgetState = true})
+    fruitConsole = fruitTab:CreateConsole({name = "Fruit farming status", text = "Checking selected zones", height = 90, follow = true, maxLines = 8})
     do
         local function accessText()
             local access = {"Current Force: " .. tostring(player:GetAttribute("Force") or "Loading")}
@@ -721,7 +771,7 @@ local uiOk, uiError = pcall(function()
             end
             return table.concat(access, "\n")
         end
-        local panel = fruitTab:CreateConsole({name = "Chopping by strength", text = accessText(), height = 220})
+        local panel = fruitTab:CreateConsole({name = "Zone strength requirements", text = accessText(), height = 220})
         state.refreshAccess = function() panel:Set(accessText()) end
     end
     do
@@ -774,9 +824,10 @@ local uiOk, uiError = pcall(function()
             local n = tonumber(text)
             return wholePoints(n) and n >= 1, "Enter a whole percentage of 1 or more"
         end
+        tab:CreateSection({name = "Giant size and checklist transfer", collapsible = false, forgetState = true})
         tab:CreateInput({
-            name = "Global Giant minimum (%)",
-            description = "Applies to all zones with Giant checked unless a zone has its own minimum.",
+            name = "Default Giant minimum (%)",
+            description = "Used where Giant is checked and the zone minimum is blank.",
             numeric = true, min = 1, value = tostring(settings.GlobalGiantMin), forgetState = true,
             validate = validSize, callback = function(text)
                 if initializing or not validSize(text) then return end
@@ -788,14 +839,14 @@ local uiOk, uiError = pcall(function()
         local function note(text)
             if summary then summary.Text = text end
         end
-        local from = tab:CreateDropdown({name = "Copy from", options = table.clone(zoneOptions),
+        local from = tab:CreateDropdown({name = "Source zone", description = "Choose the checklist and Giant minimum to copy.", options = table.clone(zoneOptions),
             value = {zoneOptions[1]}, forgetState = true, callback = function(label)
                 if source and zoneByLabel[label] ~= source then
                     copied, source = nil, nil
                     note("Press Copy")
                 end
             end})
-        local targets = tab:CreateDropdown({name = "Paste into", options = table.clone(zoneOptions),
+        local targets = tab:CreateDropdown({name = "Destination zones", description = "Choose the zones that will receive the copied settings.", options = table.clone(zoneOptions),
             multiSelect = true, value = {}, placeholder = "Choose zones", forgetState = true})
         local function storePicks(index, values)
             local picks = {}
@@ -829,12 +880,12 @@ local uiOk, uiError = pcall(function()
             state.FruitRunRequested = true
             note("Updated " .. count .. (count == 1 and " zone" or " zones"))
         end
-        tab:CreateCustom({name = "Transfer checklist", value = false, height = 36, forgetState = true,
+        tab:CreateCustom({name = "Copy zone checklist", value = false, height = 42, forgetState = true,
             render = function(frame, control)
                 local function button(title, offset, fill, ink, action)
                     local b = Instance.new("TextButton")
-                    b.Size = UDim2.fromOffset(62, 28)
-                    b.Position = UDim2.fromOffset(offset, 4)
+                    b.Size = UDim2.fromOffset(64, 32)
+                    b.Position = UDim2.fromOffset(offset, 5)
                     b.BackgroundColor3, b.TextColor3 = fill, ink
                     b.Text, b.TextSize, b.Font = title, 13, Enum.Font.GothamMedium
                     b.BorderSizePixel = 0
@@ -842,19 +893,20 @@ local uiOk, uiError = pcall(function()
                     Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
                     control:Connect(b.Activated, action)
                 end
-                button("Copy", 0, Color3.fromRGB(51,65,73), Color3.fromRGB(239,248,246), copyZone)
-                button("Paste", 68, Color3.fromRGB(141,225,185), Color3.fromRGB(15,48,39), pasteZones)
+                button("Copy", 0, palette.raised, palette.ink, copyZone)
+                button("Paste", 72, palette.accent, palette.accentInk, pasteZones)
                 summary = Instance.new("TextLabel")
-                summary.Position = UDim2.fromOffset(140, 0)
-                summary.Size = UDim2.new(1,-140,1,0)
+                summary.Position = UDim2.fromOffset(148, 0)
+                summary.Size = UDim2.new(1,-148,1,0)
                 summary.BackgroundTransparency = 1
                 summary.TextXAlignment = Enum.TextXAlignment.Left
                 summary.TextTruncate = Enum.TextTruncate.AtEnd
-                summary.TextColor3 = Color3.fromRGB(155,170,175)
-                summary.TextSize, summary.Font = 12, Enum.Font.Gotham
+                summary.TextColor3 = palette.muted
+                summary.TextSize, summary.Font = 13, Enum.Font.Gotham
                 summary.Text = "Press Copy"
                 summary.Parent = frame
             end})
+        tab:CreateSection({name = "Mutation checklist by zone", collapsible = false, forgetState = true})
         for index in ipairs(Trees.Zones) do
             local saved = settings.ZoneChop["zone" .. index]
             local selected, checked = {}, {}
@@ -882,9 +934,9 @@ local uiOk, uiError = pcall(function()
                 box.AnchorPoint = Vector2.new(1, 0.5)
                 box.Position = UDim2.new(1, -24, 0.5, 0)
                 box.Size = UDim2.new(0, 82, 1, -4)
-                box.BackgroundColor3 = Color3.fromRGB(37, 53, 58)
-                box.TextColor3 = Color3.fromRGB(171, 241, 209)
-                box.PlaceholderColor3 = Color3.fromRGB(191, 205, 209)
+                box.BackgroundColor3 = palette.raised
+                box.TextColor3 = palette.ink
+                box.PlaceholderColor3 = palette.muted
                 box.PlaceholderText = "Global"
                 box.Font, box.TextSize = Enum.Font.GothamMedium, 13
                 box.ClearTextOnFocus = false
@@ -947,8 +999,9 @@ local uiOk, uiError = pcall(function()
             end
         end
     end
-    local hunterTab = window:CreateTab({name = "Mutation hunter"})
-    toggles.MutationHunter = hunterTab:CreateToggle({name = "Hunt Glitched / Divine / Nebula / Astral", description = "Continuously scans, secures matching fruit, then hunts and hops again until you turn it off", value = settings.MutationHunter, forgetState = true, callback = function(v)
+    local hunterTab = window:CreateTab({name = "Mutation Hunter"})
+    hunterTab:CreateSection({name = "Hunt and protect", collapsible = false, forgetState = true})
+    toggles.MutationHunter = hunterTab:CreateToggle({name = "Hunt rare mutations", description = "Look for Glitched, Divine, Nebula, and Astral fruit.", value = settings.MutationHunter, forgetState = true, callback = function(v)
         setSetting("MutationHunter", v)
         if v then
             STATE.resetHunterScan()
@@ -958,19 +1011,22 @@ local uiOk, uiError = pcall(function()
             state.HunterNextHopAt = 0
         else hunterStatus("Hunter off; saved farming settings continue") end
     end})
-    toggles.HunterHop = hunterTab:CreateToggle({name = "Hop When No Reachable Rare Is Found", description = "Checks public servers after scanning; joins do not guarantee mutations", value = settings.HunterHop, forgetState = true, callback = function(v) setSetting("HunterHop", v) end})
-    toggles.ProtectHunterFruit = hunterTab:CreateToggle({name = "Keep These Mutations Out Of Auto Market", value = settings.ProtectHunterFruit, forgetState = true, callback = function(v) setSetting("ProtectHunterFruit", v) end})
-    hunterTab:CreateButton({name="Scan This Server Again", callback=function()
+    toggles.HunterHop = hunterTab:CreateToggle({name = "Switch servers when no target is found", description = "Try another public server if no reachable target turns up.", value = settings.HunterHop, forgetState = true, callback = function(v) setSetting("HunterHop", v) end})
+    toggles.ProtectHunterFruit = hunterTab:CreateToggle({name = "Keep hunted fruit out of auto-sell", description = "Protect Glitched, Divine, Nebula, and Astral fruit from automatic selling.", value = settings.ProtectHunterFruit, forgetState = true, callback = function(v) setSetting("ProtectHunterFruit", v) end})
+    hunterTab:CreateButton({name="Rescan this server", callback=function()
         STATE.resetHunterScan()
         state.HunterNextHopAt = 0
     end})
-    hunterConsole = hunterTab:CreateConsole({name = "Hunter Status", text = "Continuous hunter: FOUND / NONE OBSERVED / SCAN INCOMPLETE. Only Glitched, Divine, Nebula and Astral.", height = 160, follow = true, maxLines = 20})
-    local puddlesTab = window:CreateTab({name = "Puddles event"})
-    toggles.Puddles = puddlesTab:CreateToggle({name = "Chop snowy trees only", description = "Pauses regular farming and pickups while open. Regular work resumes when closed. Market workers stay independent. No rebuilds or reward claims. Checks the highest zone your Force allows first, then works down.", value = settings.Puddles, forgetState = true, callback = function(v) setSetting("Puddles", v) end})
-    toggles.PuddlesFilters = puddlesTab:CreateToggle({name = "Apply zone mutation and Giant filters", description = "Off lets Puddles chop any snowy tree. Regular farming settings are unchanged.", value = settings.PuddlesFilters, forgetState = true, callback = function(v) setSetting("PuddlesFilters", v) end})
-    puddlesConsole = puddlesTab:CreateConsole({name = "Snow collected", text = "Chop only mode is off", height = 100, follow = true, maxLines = 12})
-    local snipeTab = window:CreateTab({name = "Market snipe"})
-    toggles.SnipeEnabled = snipeTab:CreateToggle({name = "Auto Buy Matching Mutation Fruits", description = "Keeps buying matching fruits at or below your price cap while you have Points; requires an applicable configured cap", value = settings.SnipeEnabled, forgetState = true, callback = function(v)
+    hunterTab:CreateSection({name = "Scan activity", collapsible = false, forgetState = true})
+    hunterConsole = hunterTab:CreateConsole({name = "Hunter status", text = "Continuous hunter: FOUND / NONE OBSERVED / SCAN INCOMPLETE. Only Glitched, Divine, Nebula and Astral.", height = 160, follow = true, maxLines = 20})
+    local puddlesTab = window:CreateTab({name = "Puddles Event"})
+    puddlesTab:CreateSection({name = "Event rules", collapsible = false, forgetState = true})
+    toggles.Puddles = puddlesTab:CreateToggle({name = "Chop snowy trees only", description = "While the event is open, chop snowy trees starting with the highest zone your Force allows.", value = settings.Puddles, forgetState = true, callback = function(v) setSetting("Puddles", v) end})
+    toggles.PuddlesFilters = puddlesTab:CreateToggle({name = "Apply zone mutation and Giant filters", description = "Require the same mutation and Giant settings you use in each zone.", value = settings.PuddlesFilters, forgetState = true, callback = function(v) setSetting("PuddlesFilters", v) end})
+    puddlesConsole = puddlesTab:CreateConsole({name = "Puddles status", text = "Chop only mode is off", height = 100, follow = true, maxLines = 12})
+    local snipeTab = window:CreateTab({name = "Market Snipe"})
+    snipeTab:CreateSection({name = "Buying and price limits", collapsible = false, forgetState = true})
+    toggles.SnipeEnabled = snipeTab:CreateToggle({name = "Automatically buy matching fruit", description = "Buy only eligible listings within an enabled target’s price limit.", value = settings.SnipeEnabled, forgetState = true, callback = function(v)
         if v and state.SnipeDryRun then
             if state.Controls then state.Controls.SnipeEnabled:Set(false,true) end
             snipeStatus("Wait for the dry run to finish before enabling auto-buy.","Dry Run")
@@ -981,22 +1037,24 @@ local uiOk, uiError = pcall(function()
     do
         local function targetRow(key, label)
             local switch = "SnipeTarget" .. key
-            snipeTab:CreateCustom({name=label,value=false,height=42,forgetState=true,render=function(frame, control)
+            snipeTab:CreateCustom({name=label,value=false,height=46,forgetState=true,render=function(frame, control)
                 local name = Instance.new("TextLabel")
-                name.Size = UDim2.new(0.42,-6,1,0)
+                name.Size = UDim2.new(0.42,-8,1,0)
+                name.TextTruncate = Enum.TextTruncate.AtEnd
                 name.BackgroundTransparency = 1
                 name.TextXAlignment = Enum.TextXAlignment.Left
-                name.TextColor3 = Color3.fromRGB(237,242,245)
+                name.TextColor3 = palette.ink
                 name.TextSize, name.Font = 13, Enum.Font.GothamMedium
                 name.Text = label
                 name.Parent = frame
 
                 local cap = Instance.new("TextBox")
                 cap.Position, cap.Size = UDim2.new(0.42,0,0,5), UDim2.new(0.34,-6,1,-10)
-                cap.BackgroundColor3 = Color3.fromRGB(37,53,58)
-                cap.TextColor3, cap.PlaceholderColor3 = Color3.fromRGB(239,248,246), Color3.fromRGB(191,205,209)
+                cap.BackgroundColor3 = palette.raised
+                cap.BorderSizePixel = 0
+                cap.TextColor3, cap.PlaceholderColor3 = palette.ink, palette.muted
                 cap.TextSize, cap.Font = 13, Enum.Font.GothamMedium
-                cap.PlaceholderText = "Max P"
+                cap.PlaceholderText = "Max points"
                 cap.ClearTextOnFocus = false
                 cap.Parent = frame
                 Instance.new("UICorner",cap).CornerRadius = UDim.new(0,6)
@@ -1004,7 +1062,8 @@ local uiOk, uiError = pcall(function()
                 local enabled = Instance.new("TextButton")
                 enabled.Position, enabled.Size = UDim2.new(0.76,0,0,5), UDim2.new(0.24,0,1,-10)
                 enabled.TextSize, enabled.Font = 13, Enum.Font.GothamMedium
-                enabled.TextColor3 = Color3.fromRGB(239,248,246)
+                enabled.TextColor3 = palette.ink
+                enabled.BorderSizePixel = 0
                 enabled.Parent = frame
                 Instance.new("UICorner",enabled).CornerRadius = UDim.new(0,6)
 
@@ -1014,7 +1073,7 @@ local uiOk, uiError = pcall(function()
                 end
                 local function renderToggle()
                     enabled.Text = settings[switch] and "On" or "Off"
-                    enabled.BackgroundColor3 = settings[switch] and Color3.fromRGB(37,110,75) or Color3.fromRGB(65,70,77)
+                    enabled.BackgroundColor3 = settings[switch] and palette.enabled or palette.raised
                 end
                 renderCap()
                 renderToggle()
@@ -1039,17 +1098,18 @@ local uiOk, uiError = pcall(function()
         targetRow("Divine","Divine")
         targetRow("Giant","Giant 1000%+")
     end
-    snipeTab:CreateInput({name = "Total spending cap (0 = off)", numeric = true, min = 0,
+    snipeTab:CreateInput({name = "Total spending limit (Points)", numeric = true, min = 0,
     value = tostring(settings.SnipeTotalLimit), forgetState = true,
-    description = "Uses recorded lifetime spend and includes saved reservations.",
+    description = "Counts recorded spending and pending purchases. Enter 0 to disable the limit.",
     validate = function(text) return wholePoints(tonumber(text)), "Use whole Points" end,
     callback = function(text)
         local limit = tonumber(text)
         if not initializing and wholePoints(limit) then setSetting("SnipeTotalLimit",limit) end
     end})
-    state.SnipeFruitControl = snipeTab:CreateDropdown({name = "Fruit Types To Buy", description = "Scanning always rotates through every fruit. Only selected fruits can be bought.", options = fruitNames, multiSelect = true, value = table.clone(settings.SnipeFruits), forgetState = true,
+    state.SnipeFruitControl = snipeTab:CreateDropdown({name = "Fruit types to buy", description = "The scan checks every fruit type. Pick which types it may buy.", options = fruitNames, multiSelect = true, value = table.clone(settings.SnipeFruits), forgetState = true,
         callback = function(names) local selected = {};for _, name in ipairs(names) do if validFruitNames[name] then table.insert(selected, name) end end;setSetting("SnipeFruits", selected) end})
-    snipeTab:CreateButton({name = "Test Market Snipe (No Purchases)", callback = function()
+    snipeTab:CreateSection({name = "Dry run and activity", collapsible = false, forgetState = true})
+    snipeTab:CreateButton({name = "Test Market Snipe (No Purchases)", description = "Scan listings without buying. Auto-buy stays off after the test.", callback = function()
         if state.SnipeBuying then
             snipeStatus("A purchase was already submitted or queued. Wait for its result, then run the test.")
             return
@@ -1061,7 +1121,7 @@ local uiOk, uiError = pcall(function()
         if state.Controls then state.Controls.SnipeEnabled:Set(false,true) end
         snipeStatus("Queued a read-only scan. Auto-buy is off.","Dry Run")
     end})
-    snipeTab:CreateButton({name = "Count Uncertain Purchases As Spent (Buyer Off)", callback = function()
+    snipeTab:CreateButton({name = "Record reserved Points as spent", description = "With the buyer off, mark pending purchases as spent after checking your market history.", callback = function()
         if settings.SnipeEnabled or state.SnipeBuying or snipeLedgerError then snipeStatus("Turn buyer off before resolving pending purchases");return end
         if snipeLedger.ReservedKey then
             snipeLedger.Protected[snipeLedger.ReservedKey] = true
@@ -1070,20 +1130,22 @@ local uiOk, uiError = pcall(function()
         snipeLedger.Spent += snipeReserved();table.clear(snipeLedger.Pending)
         if saveSnipeLedger() then snipeStatus("Pending amounts recorded") else snipeStatus(snipeLedgerError) end
     end})
-    snipeIndicator = snipeTab:CreateConsole({name = "Live Snipe Status", text = "Off | Checks 0 | Last never", height = 98})
-    snipeConsole = snipeTab:CreateConsole({name = "Snipe Activity Log", text = "The lowest configured cap applies. Listings without an applicable cap are skipped.", height = 180, follow = true, maxLines = 60})
-    local salesTab = window:CreateTab({name = "Pet sales"})
-    toggles.Sell = salesTab:CreateToggle({name = "Sell Non-Bunnies When Bag Full", description = "Waits for the 100-pet bag limit; keeps locked and placed pets", value = settings.Sell, forgetState = true, callback = function(v) setSetting("Sell", v) end})
-    toggles.Market = salesTab:CreateToggle({name = "List Bunnies At 10 Points", description = "Uses open market slots; listing does not guarantee a buyer", value = settings.Market, forgetState = true, callback = function(v) setSetting("Market", v) end})
-    toggles.FruitMarket = salesTab:CreateToggle({name = "List Selected Fruits At 10 Points", description = "Lists only secured, unlocked fruits chosen below", value = settings.FruitMarket, forgetState = true, callback = function(v) setSetting("FruitMarket", v) end})
-    state.FruitMarketControl = salesTab:CreateDropdown({name = "Fruits To List At 10 Points", options = fruitNames, multiSelect = true, value = table.clone(settings.MarketFruitNames), forgetState = true, callback = function(names)
+    snipeIndicator = snipeTab:CreateConsole({name = "Market scan status", text = "Off | Checks 0 | Last never", height = 98})
+    snipeConsole = snipeTab:CreateConsole({name = "Market activity log", text = "The lowest configured cap applies. Listings without an applicable cap are skipped.", height = 180, follow = true, maxLines = 60})
+    local salesTab = window:CreateTab({name = "Sales"})
+    salesTab:CreateSection({name = "Pet sales", collapsible = false, forgetState = true})
+    toggles.Sell = salesTab:CreateToggle({name = "Sell non-Bunnies when bag is full", description = "Waits for the 100-pet bag limit; keeps locked and placed pets", value = settings.Sell, forgetState = true, callback = function(v) setSetting("Sell", v) end})
+    toggles.Market = salesTab:CreateToggle({name = "List Bunnies for 10 Points", description = "Uses open market slots; listing does not guarantee a buyer", value = settings.Market, forgetState = true, callback = function(v) setSetting("Market", v) end})
+    salesTab:CreateSection({name = "Fruit listings", collapsible = false, forgetState = true})
+    toggles.FruitMarket = salesTab:CreateToggle({name = "List selected fruit for 10 Points", description = "Lists only secured, unlocked fruits chosen below", value = settings.FruitMarket, forgetState = true, callback = function(v) setSetting("FruitMarket", v) end})
+    state.FruitMarketControl = salesTab:CreateDropdown({name = "Fruit types to list", options = fruitNames, multiSelect = true, value = table.clone(settings.MarketFruitNames), forgetState = true, callback = function(names)
         local selected = {}
         for _, name in ipairs(names) do if validFruitNames[name] then table.insert(selected, name) end end
         setSetting("MarketFruitNames", selected)
     end})
     local connectionTab = window:CreateTab({name = "Reconnect"})
-    toggles.AutoRejoin = connectionTab:CreateToggle({name = "Rejoin On Disconnect", description = "Requires main switch. Retries recognized disconnects up to three times.", value = settings.AutoRejoin, forgetState = true, callback = function(v) setSetting("AutoRejoin", v) end})
-    connectionTab:CreateConsole({name = "Settings And Rejoin Support", text = (hasPersistentFiles and "Local settings enabled." or "Session settings only.") .. "\n" .. (queueFunction and "On teleport, retry the GitHub loader. Internet access required." or "No teleport queue. Run the loader again after reconnecting."), height = 80})
+    toggles.AutoRejoin = connectionTab:CreateToggle({name = "Rejoin on disconnect", description = "With automation running, retry a recognized disconnect up to three times.", value = settings.AutoRejoin, forgetState = true, callback = function(v) setSetting("AutoRejoin", v) end})
+    connectionTab:CreateConsole({name = "Reconnect support", text = (hasPersistentFiles and "Local settings enabled." or "Session settings only.") .. "\n" .. (queueFunction and "On teleport, retry the GitHub loader. Internet access required." or "No teleport queue. Run the loader again after reconnecting."), height = 80})
     for key, control in pairs(toggles) do control:Set(startupSettings[key],true) end
     state.Controls = toggles
     state.Window = window
