@@ -3750,8 +3750,8 @@ end
 
 function STATE.trainOrChop(plot)
     if not active() or not settings.AutoTrain or not STATE.ownsBase(plot) or state.HunterTeleporting then return end
-    -- RouteToken covers outbound travel, fallback recovery and the return trip.
-    if state.RouteToken or state.FruitRouteActive or state.FruitPhase or player:GetAttribute("CarriedFruit") ~= nil then
+    -- A fetch or delivery is active work, regardless of how far away the fruit is.
+    if state.FruitRouteActive or state.FruitPhase or player:GetAttribute("CarriedFruit") ~= nil then
         state.TrainIdleSince = nil
         state.TrainLastTargetAt = os.clock()
         return
@@ -3778,7 +3778,6 @@ function STATE.trainOrChop(plot)
 
     if not target then state.TrainTravelAttempt = nil end
     if target then
-        state.TrainIdleSince = nil
         state.TrainIdleReset = nil
         state.TrainLastTargetAt = now
         STATE.resetTraining()
@@ -3801,17 +3800,7 @@ function STATE.trainOrChop(plot)
 
     if not atBase then
         state.TrainOnPad, state.TrainLast = false, nil
-        -- Require ten stationary seconds on the same character after routing ends.
-        if not state.TrainIdleSince or state.IdleRoot ~= root
-            or (root.Position - state.IdlePosition).Magnitude >= 0.25
-            or (state.TrainLastTargetAt or 0) > state.TrainIdleSince then
-            state.IdleRoot, state.IdlePosition = root, root.Position
-            state.TrainIdleSince = now
-            return
-        end
-        -- Movement intent can persist against a wall. Only real progress restarts the clock.
-        local idleLimit = humanoid.MoveDirection.Magnitude > 0 and 12 or 10
-        if now - state.TrainIdleSince < idleLimit then return end
+        if now - (state.TrainLastTargetAt or -math.huge) < 2 then return end
         if not state.TrainIdleReset then
             state.TrainIdleReset = true
             STATE.trainMessage("No ready tree. Resetting to base.")
@@ -3821,7 +3810,6 @@ function STATE.trainOrChop(plot)
         end
         return
     end
-    state.TrainIdleSince, state.IdleRoot, state.IdlePosition = nil, nil, nil
     state.TrainIdleReset = nil
     state.TrainTravelAttempt = nil
     STATE.trainStep(plot)
