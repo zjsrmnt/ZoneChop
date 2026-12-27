@@ -48,16 +48,21 @@ end
 
 local function matches(object, index)
     local enabled = filters[index]
-    if not enabled or enabled.none then return false end
+    if not enabled then return false, "checklist unavailable" end
+    if enabled.none then return false, "zone checklist is set to None" end
     local fruit = object:GetAttribute("Fruit")
-    if fruitByZone[index] and fruit ~= fruitByZone[index] then return false end
+    if fruitByZone[index] and fruit ~= fruitByZone[index] then return false, "fruit differs from the zone catalogue" end
     local giant = tonumber(object:GetAttribute("Giant")) or 0
     local minimum = tonumber(limits["zone" .. index]) or tonumber(settings.GlobalGiantMin) or 1
-    if giant > 0 and (not (enabled.giant or enabled.all) or giant < minimum) then return false end
+    if giant > 0 then
+        if not (enabled.giant or enabled.all) then return false, "Giant is unchecked" end
+        if giant < minimum then return false, "below Giant minimum of "..minimum.."%" end
+    end
     if enabled.all then return true end
     local mutation = object:GetAttribute("Mutation")
     if type(mutation) ~= "string" or clean(mutation) == "" or clean(mutation) == "normal" then
-        return giant > 0 and enabled.giant == true or enabled.normal == true
+        if giant > 0 and enabled.giant == true or enabled.normal == true then return true end
+        return false, "Normal is unchecked"
     end
     if enabled[clean(mutation)] then return true end
     if config and type(config.mutationParts) == "function" then
@@ -65,7 +70,7 @@ local function matches(object, index)
             if clean(part) ~= "normal" and enabled[clean(part)] then return true end
         end
     end
-    return false
+    return false, "mutation is unchecked"
 end
 
 local function label(object)
@@ -84,6 +89,7 @@ local function snapshotZone(index)
     local previous = treeData[index]
     local observed = {}
     local counts = {active=0,cut=0,unknown=0}
+    local newlyObserved = 0
     coverage[index] = folder ~= nil
     for _, tree in ipairs(folder and folder:GetChildren() or {}) do
         if not tree:IsA("Model") then continue end
@@ -97,13 +103,15 @@ local function snapshotZone(index)
         local old = previous and previous.trees[tree]
         if old and old.condition == "active" and condition == "cut" then
             print(string.format("[Field Scan] CUT | Zone %02d | %s | Health %s",index,label(tree),tostring(health)))
-        elseif previous and condition == "active"
-            and ((old and (old.condition == "cut" or old.id ~= id)) or (not old and previous.folder == folder)) then
-            print(string.format("[Field Scan] ACTIVE AGAIN OR NEW MODEL | Zone %02d | %s",index,label(tree)))
+        elseif old and condition == "active" and old.condition == "cut" and old.id == id then
+            print(string.format("[Field Scan] RESPAWN | Zone %02d | %s | same tracked tree",index,label(tree)))
+        elseif previous and condition == "active" and (not old or old.id ~= id) then
+            newlyObserved += 1
         end
         local trunk = tree:FindFirstChild("TrunkBase")
         observed[tree] = {id=id,condition=condition,point=trunk and trunk:IsA("BasePart") and trunk.Position or nil}
     end
+    if newlyObserved > 0 then print(string.format("[Field Scan] LOADED OR NEW | Zone %02d | %d active trees",index,newlyObserved)) end
     treeData[index] = {folder=folder,trees=observed,counts=counts}
 end
 
@@ -131,16 +139,27 @@ local function drops()
         local zone = dropZone(drop)
         local prompt = drop:FindFirstChildWhichIsA("ProximityPrompt",true)
         local owner = drop:GetAttribute("OnlyFor")
-        local allowed = zone ~= nil and matches(drop,zone) and prompt ~= nil and prompt.Enabled
-            and (owner == nil or owner == player.UserId)
-        visible[drop] = {uid=uid,zone=zone,match=allowed}
+        local allowed, reason = false, "zone unresolved"
+        if zone then
+            allowed, reason = matches(drop,zone)
+            if allowed then
+                if owner ~= nil and owner ~= player.UserId then
+                    allowed, reason = false, "reserved for another player"
+                elseif not prompt then
+                    allowed, reason = false, "pickup prompt is absent"
+                elseif not prompt.Enabled then
+                    allowed, reason = false, "pickup prompt is disabled"
+                end
+            end
+        end
+        visible[drop] = {uid=uid,zone=zone,match=allowed,reason=reason}
         local old = previous[drop]
-        if not old or old.uid ~= uid or old.zone ~= zone or old.match ~= allowed then
+        if not old or old.uid ~= uid or old.zone ~= zone or old.match ~= allowed or old.reason ~= reason then
             print(string.format("[Field Scan] %s | %s | %s",allowed and "MATCH" or "DROP",label(drop),
-                zone and string.format("Zone %02d | %s",zone,allowed and "eligible" or (hasChecklist and "filtered or unavailable" or "checklist unavailable"))
+                zone and string.format("Zone %02d | %s",zone,allowed and "eligible" or reason)
                     or "zone unresolved"))
         end
-        if allowed then table.insert(candidates,{object=drop,point=drop:GetPivot().Position,caption="Drop: "..label(drop)}) end
+        if allowed then table.insert(candidates,{object=drop,point=drop:GetPivot().Position,caption="Drop: "..label(drop)..string.format(" [Zone %02d]",zone)}) end
     end
     knownDrops = visible
     return candidates
@@ -158,7 +177,7 @@ local function reportRoute(candidates)
             if not force or not required or force < required then continue end
             for tree, info in pairs(state.trees) do
                 if tree.Parent == state.folder and (tonumber(tree:GetAttribute("Health")) or 0) > 0 and info.point and matches(tree,index) then
-                    table.insert(candidates,{object=tree,point=info.point,caption="Tree: "..label(tree)})
+                    table.insert(candidates,{object=tree,point=info.point,caption="Tree: "..label(tree)..string.format(" [Zone %02d]",index)})
                 end
             end
         end
@@ -188,14 +207,15 @@ local function reportRoute(candidates)
 end
 
 local function reportCoverage()
-    local loaded, active, cut, unknown = 0, 0, 0, 0
+    local loaded, populated, active, cut, unknown = 0, 0, 0, 0, 0
     for index, state in pairs(treeData) do
         if coverage[index] then loaded += 1 end
+        if next(state.trees) then populated += 1 end
         active += state.counts.active
         cut += state.counts.cut
         unknown += state.counts.unknown
     end
-    print(string.format("[Field Scan] COVERAGE %d/%d zones | active %d | cut %d | unknown %d",loaded,ZONE_COUNT,active,cut,unknown))
+    print(string.format("[Field Scan] COVERAGE %d/%d zones visible | %d with observed trees | active %d | cut %d | unknown %d",loaded,ZONE_COUNT,populated,active,cut,unknown))
 end
 
 print("[Field Scan] STARTED for " .. DURATION .. " seconds. Walk or play normally. " .. (hasChecklist and "Read saved/live ZoneChop checklist." or "No ZoneChop checklist found. Reporting observations only."))
