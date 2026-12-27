@@ -2311,49 +2311,665 @@ function STATE.gate()
     return gate,axis,gate-axis*18
 end
 
+do
+    local AGENT = {AgentRadius=2, AgentHeight=5, AgentCanJump=true, WaypointSpacing=10}
+    local WIDE_AGENT = {AgentRadius=4, AgentHeight=5, AgentCanJump=true, WaypointSpacing=10}
+    local WAYPOINT_REACH, PROGRESS, STALL_SECONDS = 2.2, 1, 0.65
+    -- The tree-only sweep adds padding to the standard agent radius.
+    local TREE_CLEARANCE, AVOID_CLEARANCE, AVOID_SECONDS = 3, 4.5, 14
+    local WIDE_RETRY_LIMIT = 2
+
+    local CHECKPOINT_TRIGGER, CHECKPOINT_MAX = 180, 155
+    -- Longer legs still use Roblox waypoints. Reject large detours and jumps
+    -- on lookahead legs, then let the original short checkpoint planner handle them.
+    local LOOKAHEAD_MAX_DISTANCE = 520
+    local LOOKAHEAD_SPANS = {10,9,8,7,6,5,3,2,1}
+    -- The prefetched first waypoint is valid only near the previous leg's endpoint.
+    local HANDOFF_RADIUS, HANDOFF_HEIGHT = 4, 8
+
+
+    local function horizontal(a,b)
+        return Vector3.new(a.X-b.X,0,a.Z-b.Z).Magnitude
+    end
+
+    local function treeFolders()
+        local lobby = workspace:FindFirstChild("Lobby")
+        local zones = lobby and lobby:FindFirstChild("TreeZones")
+        local folders = {}
+        for _, zone in ipairs(zones and zones:GetChildren() or {}) do
+            local trees = zone:FindFirstChild("Trees")
+            if trees then table.insert(folders,trees) end
+        end
+        return folders
+    end
+
+    local function queryFilter(params, included, group)
+        params.FilterType = Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances = included
+        params.RespectCanCollide = true
+        params.CollisionGroup = group
+        return params
+    end
+
+    local function treeHit(params, from, to, radius)
+        if not params or (to-from).Magnitude < 0.05 then return nil end
+        return workspace:Spherecast(from+Vector3.new(0,1,0),radius,to-from,params)
+    end
+
+    local function routeBlock(origin, steps, clearance)
+        if not clearance.trees and not clearance.avoid and #clearance.spots==0 then return nil,false end
+        local tight = false
+        local from = origin
+        for _, step in ipairs(steps) do
+            local to = step.Position
+            if treeHit(clearance.avoid,from,to,AVOID_CLEARANCE) then return "recently blocked trunk" end
+            local delta = Vector3.new(to.X-from.X,0,to.Z-from.Z)
+            for _, part in ipairs(clearance.parts) do
+                local offset = Vector3.new(from.X-part.Position.X,0,from.Z-part.Position.Z)
+                -- Spherecasts skip initial overlap. Reject following a blocked
+                -- trunk inward even when the cast starts inside its padding.
+                if math.abs(from.Y+1-part.Position.Y)<=part.Size.Y/2+AVOID_CLEARANCE
+                    and offset.Magnitude<=math.max(part.Size.X,part.Size.Z)/2+AVOID_CLEARANCE
+                    and offset:Dot(delta)<0 then return "recently blocked trunk" end
+            end
+            for _, spot in ipairs(clearance.spots) do
+                local offset = Vector3.new(from.X-spot.X,0,from.Z-spot.Z)
+                -- Allow escape away from an approach the character already occupies.
+                if delta.Magnitude>0.05 and offset:Dot(delta)<0 then
+                    local fraction = math.clamp(-offset:Dot(delta)/delta:Dot(delta),0,1)
+                    if (offset+delta*fraction).Magnitude<3 then return "recently stalled approach" end
+                end
+            end
+            if not tight and treeHit(clearance.trees,from,to,TREE_CLEARANCE) then
+                tight = true
+                if not clearance.avoid and #clearance.spots==0 then return nil,true end
+            end
+            from = to
+        end
+        return nil,tight
+    end
+
+    local function pathTo(startPoint, goal, agent)
+        local path = PathfindingService:CreatePath(agent)
+        local ok, steps, reason = pcall(function()
+            path:ComputeAsync(startPoint,goal)
+            if path.Status ~= Enum.PathStatus.Success then return nil,tostring(path.Status) end
+            return path:GetWaypoints()
+        end)
+        path:Destroy()
+        if not ok then return nil,tostring(steps) end
+        if not steps or #steps == 0 then return nil,reason or "no waypoints" end
+        if horizontal(steps[#steps].Position,goal) > 4 then return nil,"route ends short of destination" end
+        return steps
+    end
+
+    local function candidate(name, origin, destinations, active, clearance)
+        local distance, previous, waypoints = 0,origin,{}
+        local tightRoute = false
+        for _, goal in ipairs(destinations) do
+            if not active() then return nil,"planning stopped" end
+            local steps, reason = pathTo(previous,goal,AGENT)
+            if not active() then return nil,"planning stopped" end
+            if not steps then return nil,reason end
+            local blocked, tight = routeBlock(previous,steps,clearance)
+            if blocked or (tight and clearance.wideRetries<WIDE_RETRY_LIMIT) then
+                clearance.wideRetries += 1
+                local wide = pathTo(previous,goal,WIDE_AGENT)
+                if not active() then return nil,"planning stopped" end
+                if wide then
+                    local wideBlocked, wideTight = routeBlock(previous,wide,clearance)
+                    if not wideBlocked and (blocked or not wideTight) then
+                        steps, blocked, tight = wide, nil, wideTight
+                    end
+                end
+            end
+            if blocked then return nil,blocked end
+            tightRoute = tightRoute or tight
+            for _, step in ipairs(steps) do
+                local position = step.Position
+                if (position-previous).Magnitude > 0.05 then
+                    distance += (position-previous).Magnitude
+                    table.insert(waypoints,step)
+                end
+                previous=position
+            end
+        end
+        return {name=name,distance=distance,waypoints=waypoints,tight=tightRoute}
+    end
+
+    local function plan(origin, center, axis, depth, speed, preferEntrance, active, clearance)
+        local goal = center-axis*depth
+        local plans = {{name="direct navigation",points={goal}}}
+        if (origin-center):Dot(axis)>12 then
+            table.insert(plans,{name="via curtain entrance",points={center+axis*12,goal}})
+        end
+        if preferEntrance and #plans>1 then plans[1],plans[2]=plans[2],plans[1] end
+        local best
+        for _, spec in ipairs(plans) do
+            local route, reason = candidate(spec.name,origin,spec.points,active,clearance)
+            if not active() then return nil end
+            if route then
+                print(string.format("[Fruit Route] %s | %.1f studs | ~%.1fs at current WalkSpeed",route.name,route.distance,route.distance/speed))
+                if not best or (best.tight and not route.tight)
+                    or (best.tight==route.tight and not preferEntrance and route.distance<best.distance) then best=route end
+                if preferEntrance and not route.tight then break end
+            else
+                print("[Fruit Route] " .. spec.name .. " unavailable | " .. reason)
+            end
+        end
+        if not best then return nil end
+        return best,goal
+    end
+
+    local function planLookahead(origin, loadedZones, currentZone, maxSpan, active, clearance)
+        local skipped = {}
+        local outboundZone = clearance.outboundZone
+        local direction = outboundZone and 1 or -1
+        local chosen, goal, chosenSpan
+        for _, span in ipairs(LOOKAHEAD_SPANS) do
+            if span>maxSpan or span>math.abs(currentZone-(outboundZone or 1)) then continue end
+            if not active() then return nil end
+            local index = currentZone+direction*span
+            local target = loadedZones[index]
+            local reason
+            if not target then
+                reason = "ground not loaded"
+            elseif target.gain < (span==1 and 22 or 28) or target.distance > LOOKAHEAD_MAX_DISTANCE then
+                reason = "outside lookahead range"
+            else
+                local route, failure = candidate(target.name,origin,{target.point},active,clearance)
+                if not active() then return nil end
+                if not route then
+                    reason = failure
+                elseif route.distance > target.distance*(span>=5 and 1.18 or 1.35) then
+                    reason = "detour too long"
+                else
+                    for _, step in ipairs(route.waypoints) do
+                        if step.Action == Enum.PathWaypointAction.Jump then
+                            reason = "path requires a jump"
+                            break
+                        end
+                    end
+                    if not reason then
+                        if not chosen or not route.tight or span>=2 then
+                            chosen, goal, chosenSpan = route, target.point, span
+                        end
+                        if not route.tight then break end
+                        continue
+                    end
+                end
+            end
+            table.insert(skipped,string.format("Zone%d (%s)",index,reason))
+        end
+        if chosen then
+            local span = chosenSpan
+            local tier = span>=5 and "5-10" or span>=2 and "2-3" or "1"
+            local reduced = (maxSpan>=5 and span<5) or (maxSpan>=2 and span==1)
+            print(string.format("[Fruit Route] LOOKAHEAD | tier %s | %d zone(s) | Zone%d to Zone%d%s",tier,span,currentZone,currentZone+direction*span,
+                #skipped>0 and ((reduced and " | fallback; skipped " or " | skipped ")..table.concat(skipped,", ")) or ""))
+            chosen.lookaheadSpan, chosen.lookaheadTier = span, tier
+            return chosen,goal
+        end
+        if #skipped>0 then
+            print("[Fruit Route] LOOKAHEAD | original checkpoints | skipped "..table.concat(skipped,", "))
+        end
+    end
+
+    local function planCheckpoint(origin, center, axis, rotate, maxSpan, active, clearance)
+        local lobby = workspace:FindFirstChild("Lobby")
+        local zones = lobby and lobby:FindFirstChild("TreeZones")
+        local depth = (origin-center):Dot(axis)
+        if depth < 42 then return nil end
+        local lateralAxis = Vector3.new(-axis.Z,0,axis.X)
+        local lateral = (origin-center):Dot(lateralAxis)
+        local grounded = {}
+        local loadedZones, currentZone, nearest = {}, nil, math.huge
+        for _, zone in ipairs(zones and zones:GetChildren() or {}) do
+            local ground = zone:FindFirstChild("Ground")
+            if not ground or not ground:IsA("BasePart") then continue end
+            local point = ground.Position + Vector3.new(0,ground.Size.Y/2+3,0)
+            local gain = depth - (point-center):Dot(axis)
+            local distance = horizontal(origin,point)
+            local index = tonumber(zone.Name:match("^Zone(%d+)$"))
+            if index and maxSpan>0 then
+                loadedZones[index] = {point=point,name=zone.Name.." ground",gain=gain,distance=distance}
+                if distance < nearest then
+                    currentZone, nearest = index, distance
+                end
+            end
+            if gain >= 28 and gain <= CHECKPOINT_MAX and distance <= CHECKPOINT_MAX then
+                table.insert(grounded,{point=point,name=zone.Name.." ground",gain=gain})
+            end
+        end
+        if maxSpan>0 and currentZone and nearest <= CHECKPOINT_MAX then
+            local route, goal = planLookahead(origin,loadedZones,currentZone,maxSpan,active,clearance)
+            if route then return route,goal end
+        end
+        if not active() then return nil end
+        if rotate then
+            print("[Fruit Route] LOOKAHEAD | fallback to original checkpoint reroute")
+        end
+        table.sort(grounded,function(a,b) return a.gain>b.gain end)
+        -- If this portion of the forest has not streamed, try short inward goals
+        -- at the current lane and toward the center. Roblox must validate each leg.
+        local candidates = {}
+        for i=1,math.min(2,#grounded) do table.insert(candidates,grounded[i]) end
+        for _, stride in ipairs({135,82,42}) do
+            local nextDepth = math.max(14,depth-stride)
+            if depth-nextDepth < 24 then continue end
+            local lane = #candidates % 2 == 0 and lateral or lateral*0.5
+            local point = center+axis*nextDepth+lateralAxis*lane
+            if horizontal(origin,point)<=CHECKPOINT_MAX then
+                table.insert(candidates,{point=point,name="inward checkpoint",gain=depth-nextDepth})
+            end
+        end
+        -- When a leg stalls, skip the first old choice and try other loaded lanes.
+        if rotate and #candidates>1 then
+            local first = table.remove(candidates,1)
+            table.insert(candidates,first)
+        end
+        local best, goal, bestScore
+        for _, nextStop in ipairs(candidates) do
+            local route = candidate(nextStop.name,origin,{nextStop.point},active,clearance)
+            if not active() then return nil end
+            if route and route.distance<=CHECKPOINT_MAX*1.6 then
+                local score = route.distance + horizontal(nextStop.point,center)
+                if not best or (best.tight and not route.tight) or (best.tight==route.tight and not rotate and score<bestScore) then
+                    best,goal,bestScore=route,nextStop.point,score
+                end
+                if rotate and not route.tight then break end
+            end
+        end
+        return best,goal
+    end
+
+    local function navigate(destination, zone, needed, running)
+        local fruit = player:GetAttribute("CarriedFruit")
+        local character = player.Character
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        local human = character and character:FindFirstChildOfClass("Humanoid")
+        if not root or not human or human.Health <= 0 then return "Character is unavailable" end
+        local center, axis
+        if destination then
+            local delta = root.Position-destination
+            local flat = Vector3.new(delta.X,0,delta.Z)
+            if flat.Magnitude<=WAYPOINT_REACH then return "Reached" end
+            axis = flat.Unit
+            center = destination+axis*18
+        else
+            center, axis = STATE.gate()
+            if not center then return "ForestCurtain return reference is unavailable" end
+
+        end
+        local sideways = Vector3.new(-axis.Z,0,axis.X)
+
+        local avoidedParts, avoidedSpots = {}, {}
+        local function routeClearance()
+            local folders, parts, spots = treeFolders(), {}, {}
+            local now = os.clock()
+            for part, untilTime in pairs(avoidedParts) do
+                if now>=untilTime or not part.Parent then avoidedParts[part] = nil
+                else table.insert(parts,part) end
+            end
+            for index=#avoidedSpots,1,-1 do
+                local spot = avoidedSpots[index]
+                if now>=spot.untilTime then table.remove(avoidedSpots,index)
+                else table.insert(spots,spot.position) end
+            end
+            local group = root.CollisionGroup
+            return {
+                folders=folders,
+                parts=parts,
+                trees=#folders>0 and queryFilter(RaycastParams.new(),folders,group) or nil,
+                avoid=#parts>0 and queryFilter(RaycastParams.new(),parts,group) or nil,
+                spots=spots,
+                wideRetries=0,
+                outboundZone=zone,
+            }
+        end
+        local function safeSide(position)
+            if destination then return horizontal(position,destination)<=WAYPOINT_REACH end
+            local delta = position-center
+            return math.abs(delta.Y)<=8 and delta:Dot(axis)>=-45 and delta:Dot(axis) <= -16 and math.abs(delta:Dot(sideways)) <= 20
+        end
+        local function sameCharacter()
+            return player.Character == character and root.Parent == character and human.Health>0
+        end
+        local function curtainClosed()
+            return TreeModule and TreeModule:GetAttribute("CurtainClosed") == true
+        end
+        local function stillCarrying()
+            return running() and sameCharacter() and (not needed or needed())
+                and player:GetAttribute("CarriedFruit")==fruit and not curtainClosed()
+        end
+        -- Main inventory accounting verifies the fruit after the crossing.
+        local function waitForDelivery()
+            if player:GetAttribute("CarriedFruit")~=nil then
+                local limit=os.clock()+2
+                while stillCarrying() and os.clock()<limit do task.wait(0.05) end
+            end
+            if player:GetAttribute("CarriedFruit")~=nil then return "Still carrying" end
+            if sameCharacter() and safeSide(root.Position) then return "Crossed" end
+            return "Carry ended outside the safe corridor"
+        end
+        local function walk(route, onStart)
+            for index, step in ipairs(route.waypoints) do
+                if not stillCarrying() then return false,"carry ended, curtain closed, or test stopped" end
+                if horizontal(root.Position,step.Position) <= WAYPOINT_REACH then continue end
+                if step.Action == Enum.PathWaypointAction.Jump then human.Jump = true end
+                human:MoveTo(step.Position)
+                if onStart then
+                    onStart()
+                    onStart = nil
+                end
+                local best, progressAt, refreshAt = horizontal(root.Position,step.Position),os.clock(),os.clock()+4
+                while stillCarrying() do
+                    local distance, now = horizontal(root.Position,step.Position),os.clock()
+                    if distance <= WAYPOINT_REACH then break end
+                    if player.GameplayPaused then
+                        progressAt = now
+                        task.wait(0.05)
+                        continue
+                    end
+                    if distance < best-PROGRESS then best,progressAt=distance,now end
+                    if now-progressAt >= STALL_SECONDS then
+                        return false,"stalled at waypoint "..index,step.Position
+                    end
+                    if now>=refreshAt then human:MoveTo(step.Position); refreshAt=now+4 end
+                    task.wait(0.05)
+                end
+            end
+            return stillCarrying(), "route interrupted"
+        end
+
+        local function rememberBlock(blockedPoint)
+            local origin = root.Position
+            local approach = Vector3.new(blockedPoint.X-origin.X,0,blockedPoint.Z-origin.Z)
+            if approach.Magnitude<0.05 then return end
+            local forward = approach.Unit
+            local side = Vector3.new(-forward.Z,0,forward.X)
+            local clearance = routeClearance()
+            local hit = treeHit(clearance.trees,origin,origin+forward*8,TREE_CLEARANCE)
+            local trunk = hit and hit.Instance
+            if not trunk and #clearance.folders>0 then
+                local overlap = queryFilter(OverlapParams.new(),clearance.folders,root.CollisionGroup)
+                local nearest = math.huge
+                for _, part in ipairs(workspace:GetPartBoundsInRadius(origin,TREE_CLEARANCE,overlap)) do
+                    local distance = (part.Position-origin).Magnitude
+                    if distance<nearest then trunk, nearest = part, distance end
+                end
+            end
+            if trunk then
+                avoidedParts[trunk] = os.clock()+AVOID_SECONDS
+                print("[Fruit Route] TRUNK | possible collision at "..trunk.Name.." | temporarily avoiding it")
+            else
+                table.insert(avoidedSpots,{position=origin+forward*math.min(5,horizontal(origin,blockedPoint)),untilTime=os.clock()+AVOID_SECONDS})
+                print("[Fruit Route] RECOVERY | obstacle not identified | avoiding the stalled approach")
+            end
+        end
+
+        local function chooseRoute(origin, depth, maxSpan, recovering, active)
+            local clearance = routeClearance()
+            local distance = horizontal(origin,center-axis*depth)
+            -- Retain the main player-avoidance lanes when the inward lane is threatened.
+            local ahead = (origin-center):Dot(axis)
+            if not destination and ahead>120 then
+                local threats = carryThreats()
+                local lane = math.clamp((origin-center):Dot(sideways),-40,40)
+                local middle = center+axis*(ahead-90)
+                local straight = middle+sideways*lane
+                local best, score = straight, carryRouteScore(origin,straight,threats)
+                for _, offset in ipairs({-40,-22,0,22,40}) do
+                    local point = middle+sideways*offset
+                    local cost = carryRouteScore(origin,point,threats)
+                    if cost<score then best,score=point,cost end
+                end
+                if best~=straight then
+                    local detour = candidate("player avoidance",origin,{best},active,clearance)
+                    if detour then return detour,best,true end
+                end
+            end
+            if distance <= CHECKPOINT_TRIGGER then
+                if destination then
+                    local direct = candidate("outbound",origin,{destination},active,clearance)
+                    if direct then return direct,destination,false end
+                else
+                local route, goal = plan(origin,center,axis,depth,math.max(1,human.WalkSpeed),recovering,active,clearance)
+                if route then return route,goal,false end
+                end
+            end
+            if not active() then return nil end
+            local route, goal = planCheckpoint(origin,center,axis,recovering,maxSpan,active,clearance)
+            return route,goal,route~=nil
+        end
+
+        local function prefetchNext(route, depth)
+            local job = {origin=route.waypoints[#route.waypoints].Position}
+            task.spawn(function()
+                local function active()
+                    return not job.discarded and stillCarrying()
+                end
+                if not active() then return end
+                local ok, nextRoute, goal, checkpoint = pcall(chooseRoute,job.origin,depth,10,false,active)
+                if not active() then return end
+                if ok and nextRoute then
+                    job.route, job.goal, job.checkpoint = nextRoute, goal, checkpoint
+                    print("[Fruit Route] PREFETCH | Ready: "..nextRoute.name)
+                else
+                    job.reason = ok and "no route from the projected endpoint" or tostring(nextRoute)
+                end
+            end)
+            return job
+        end
+
+        if curtainClosed() then return "Curtain is closed. Test again while the forest entrance is open." end
+        
+        local depth = 18
+        local stalls = 0
+        local maxSpan = 10
+        local pendingRoute
+        local leg = 0
+        local function pushUntilRoute(slide)
+            print("[Fruit Route] [Fallback: Brute-Force]")
+            local target = center-axis*depth
+            local side = Vector3.new(-axis.Z,0,axis.X)
+            local sign = stalls%2==0 and 1 or -1
+            local last = root.Position
+            local nextCheck = os.clock()+0.45
+            local nextScan = 0
+            local job
+            while stillCarrying() do
+                local position, now = root.Position, os.clock()
+                if player.GameplayPaused then
+                    nextCheck = now+0.45
+                elseif safeSide(position) and (depth==18 or horizontal(position,target)<=WAYPOINT_REACH) then
+                    if job then job.cancelled = true end
+                    return {name="safe side",waypoints={},distance=0},target,false
+                else
+                    if now>=nextCheck then
+                        slide = horizontal(position,last)<1
+                        if slide then sign = -sign end
+                        last, nextCheck = position, now+0.45
+                    end
+                    if job and job.done then
+                        local route = job.route
+                        if route and #route.waypoints>0 then
+                            -- Join only at a nearby waypoint, never reverse to a stale origin.
+                            local close = horizontal(position,job.origin)<=HANDOFF_RADIUS
+                                and math.abs(position.Y-job.origin.Y)<=HANDOFF_HEIGHT
+                            if not close then
+                                for i=1,#route.waypoints-1 do
+                                    local point = route.waypoints[i].Position
+                                    if horizontal(position,point)<=HANDOFF_RADIUS and math.abs(position.Y-point.Y)<=HANDOFF_HEIGHT then
+                                        route.waypoints = {table.unpack(route.waypoints,i+1)}
+                                        close = true
+                                        break
+                                    end
+                                end
+                            end
+                            if close and horizontal(position,job.goal)>WAYPOINT_REACH
+                                and not routeBlock(position,route.waypoints,routeClearance()) then
+                                print("[Fruit Route] [Route Found: Auto-Resuming Route] "..route.name)
+                                return route,job.goal,job.checkpoint
+                            end
+                        end
+                        if not route then maxSpan = maxSpan>3 and 3 or 1 end
+                        job = nil
+                    end
+                    if slide then
+                        local delta = target-position
+                        local direction = Vector3.new(delta.X,0,delta.Z)
+                        if direction.Magnitude>0.1 then
+                            human.Jump = true
+                            human:MoveTo(position+direction.Unit*8+side*(sign*9))
+                        else
+                            human:MoveTo(target)
+                        end
+                    else
+                        human:MoveTo(target)
+                    end
+                    if not job and now>=nextScan and stillCarrying() then
+                        local scan = {origin=root.Position}
+                        job = scan
+                        nextScan = now+0.25
+                        task.spawn(function()
+                            local function active() return not scan.cancelled and stillCarrying() end
+                            local ok,route,goal,checkpoint = pcall(chooseRoute,scan.origin,depth,maxSpan,true,active)
+                            if ok then
+                                scan.route,scan.goal,scan.checkpoint = route,goal,checkpoint
+                            elseif active() then
+                                print("[Fruit Route] Scan error | "..tostring(route))
+                            end
+                            scan.done = true
+                        end)
+                    end
+                end
+                task.wait(0.05)
+            end
+            if job then job.cancelled = true end
+        end
+        while stillCarrying() do
+            leg += 1
+            while stillCarrying() and player.GameplayPaused do task.wait(0.1) end
+            if not stillCarrying() then break end
+            local origin = root.Position
+            local route, goal, checkpoint
+            local needPush = stalls>0 and (not safeSide(origin) or depth==34)
+            if pendingRoute then
+                local job = pendingRoute
+                pendingRoute = nil
+                job.discarded = true
+                local reason = job.reason or "route not ready"
+                if job.route then
+                    reason = "position changed"
+                    if horizontal(origin,job.origin)<=HANDOFF_RADIUS and math.abs(origin.Y-job.origin.Y)<=HANDOFF_HEIGHT then
+                        local tight
+                        reason, tight = routeBlock(origin,job.route.waypoints,routeClearance())
+                        if not reason then
+                            job.route.tight = job.route.tight or tight
+                            route, goal, checkpoint = job.route, job.goal, job.checkpoint
+                            print("[Fruit Route] PREFETCH | Handoff: "..route.name)
+                        end
+                    end
+                end
+                if not route then
+                    needPush = true
+                    print("[Fruit Route] PREFETCH | Replanning from current position: "..reason)
+                end
+            end
+            if not route and not needPush then
+                route, goal, checkpoint = chooseRoute(origin,depth,maxSpan,stalls>0,stillCarrying)
+            end
+            if not running() then return "Stopped" end
+            if not route then
+                if not needPush then maxSpan = maxSpan>3 and 3 or 1 end
+                route, goal, checkpoint = pushUntilRoute(stalls>0)
+                if not route then break end
+                origin = root.Position
+            end
+            do
+                local activeTier = route.lookaheadTier and (" | active tier "..route.lookaheadTier) or ""
+                if route.tight then
+                    print("[Fruit Route] CLEARANCE | tight passage; using a standard walkable route")
+                end
+                print(string.format("[Fruit Route] %s %d | %s | %.1f studs%s",checkpoint and "Checkpoint leg" or destination and "Outbound leg" or "Safe-zone leg",leg,route.name,route.distance,activeTier))
+                local onStart
+                if checkpoint then
+                    onStart = function() pendingRoute = prefetchNext(route,depth) end
+                end
+                local reached, reason, blockedPoint = walk(route,onStart)
+                if not destination and player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
+                if reached and checkpoint and (origin-root.Position):Dot(axis) >= 18 and not safeSide(root.Position) then
+                    stalls = 0
+                    maxSpan = 10
+                    continue
+                end
+                if pendingRoute then
+                    pendingRoute.discarded = true
+                    pendingRoute = nil
+                end
+                if reached and safeSide(root.Position) then
+                    if destination then return "Reached" end
+                    print("[Fruit Route] Safe side reached. Checking delivery.")
+                    local result = waitForDelivery()
+                    if result ~= "Still carrying" then return result end
+                    stalls += 1
+                    if depth==34 then return "Fruit still carried inside safe zone" end
+                    if depth == 18 then
+                        depth = 34
+                        print("[Fruit Route] Still carrying. Checking the deeper lobby waypoint.")
+                    end
+                elseif not reached then
+                    if not stillCarrying() then break end
+                    stalls += 1
+                    local span = route.lookaheadSpan or maxSpan
+                    maxSpan = span>=5 and 3 or 1
+                    print("[Fruit Route] Replan | "..reason)
+                    print("[Fruit Route] LOOKAHEAD | blocked; fallback to tier "..(maxSpan==3 and "2-3" or "1"))
+                    if blockedPoint then rememberBlock(blockedPoint) end
+                else
+                    stalls += 1
+                    maxSpan = 1
+                    print("[Fruit Route] Route ended without enough inward progress. Replanning.")
+                end
+            end
+        end
+        if sameCharacter() and STATE.alive() then
+            human:MoveTo(root.Position)
+        end
+        if not destination and player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
+        if not running() then return "Stopped" end
+        if not sameCharacter() then return "Character changed before delivery" end
+        if curtainClosed() then return "Curtain closed before delivery" end
+        return destination and "Target changed" or "Carried fruit changed before delivery"
+    end
+
+
+    function STATE.routeFruit(destination, index, needed)
+        local token = {}
+        state.RouteToken = token
+        local function valid()
+            return state.RouteToken==token and active() and not state.HunterTeleporting
+        end
+        local ok, result = pcall(navigate,destination,index,needed,valid)
+        if state.RouteToken==token then state.RouteToken=nil end
+        if not ok then
+            warn("[Fruit Route] "..tostring(result))
+            return false
+        end
+        return result=="Reached" or result=="Crossed"
+    end
+end
+
 local function bringFruitHome()
     local carried = player:GetAttribute("CarriedFruit")
     if carried == nil then return true end
-    local center,outward,exit = STATE.gate()
+    local center,_,exit = STATE.gate()
     if not center then return false end
-    local sideways = Vector3.new(-outward.Z, 0, outward.X)
     local expected = state.PendingDelivery
     local before = expected and expected.Before or state.FruitSecured
-    local homeDepth = -18
-    local carryingNeeded = function() return active() and player:GetAttribute("CarriedFruit") ~= nil end
-    -- The last leg crosses the middle of the gate onto the lobby path.
     state.FruitReturnPoint = exit
-    local extended = false
-    while active() and carryingNeeded() do
-        local _, _, current = characterParts()
-        if not current then return false end
-        local depth = math.max(homeDepth, (current.Position-center):Dot(outward) - 90)
-        local lateral = math.clamp((current.Position - center):Dot(sideways), -40, 40)
-        local threats = carryThreats()
-        local options = depth <= 30 and {0} or {lateral, -40, -22, 0, 22, 40}
-        local bestPoint, bestScore
-        for _, lane in ipairs(options) do
-            local point = center + outward * depth + sideways * lane
-            local score = carryRouteScore(current.Position, point, threats)
-            if not bestScore or score < bestScore then bestPoint, bestScore = point, score end
-        end
-        local detouring = math.abs(bestPoint:Dot(sideways) - lateral) > 8
-        status(depth == homeDepth and "Carrying fruit through the center exit" or detouring and "Avoiding players while returning fruit" or "Returning fruit to the lobby")
-        if not walkTo(bestPoint, carryingNeeded) then
-            if player:GetAttribute("CarriedFruit") ~= nil then return false end
-            break
-        end
-        if depth == homeDepth then
-            local deadline = os.clock() + 2
-            while active() and carryingNeeded() and os.clock() < deadline do task.wait(0.05) end
-            if carryingNeeded() then
-                if extended then return false end
-                extended = true
-                homeDepth -= 16
-                state.FruitReturnPoint = center + outward * homeDepth
-            end
-        end
-    end
+    local crossed = STATE.routeFruit(nil,nil,nil)
     if player:GetAttribute("CarriedFruit") ~= nil then return false end
     local deadline = os.clock()+3
     local function delivered()
@@ -2366,7 +2982,7 @@ local function bringFruitHome()
     end
     repeat updateSecuredFruitTools(false); if delivered() then break end; task.wait(0.05) until os.clock()>=deadline
     state.PendingDelivery=nil
-    if delivered() then
+    if crossed and delivered() then
         state.LastFruitOutcome = "Secured " .. tostring(carried)
         status(state.LastFruitOutcome)
     else
@@ -2689,7 +3305,7 @@ local function retrieveFruitDrop(plot, drop, index, fromChop, sourceId)
             end
             local _, _, root = characterParts()
             local target = root and Vector3.new(position.X, root.Position.Y, position.Z) or position
-            if walkFruitLine(target, pickupNeeded) and pickupNeeded() and prompt.Parent and prompt.Enabled then
+            if STATE.routeFruit(target,index,pickupNeeded) and pickupNeeded() and prompt.Parent and prompt.Enabled then
                 if settings.MutationHunter then
                     state.HunterPickupAttempt = {RunId = runId, Fruit = fruit, Mutation = mutation, At = os.clock()}
                 end
@@ -2763,7 +3379,7 @@ function STATE.collectAfterChop(plot, index, origin, id, before)
 end
 
 -- Both farming modes use the same geometry and final checks. Only normal mode collects drops.
-function STATE.cutTree(tree,index,axe,humanoid,root,needed,seconds)
+function STATE.cutTree(tree,index,axe,humanoid,root,needed,seconds,fruitRoute)
     local base = tree:FindFirstChild("TrunkBase")
     local id = tree:GetAttribute("TreeId")
     if not base or not needed() then return "changed" end
@@ -2773,8 +3389,12 @@ function STATE.cutTree(tree,index,axe,humanoid,root,needed,seconds)
     local spot=origin + delta.Unit*math.max(1,math.min(7,Trees.Reach-3))
     spot=Vector3.new(spot.X,origin.Y-base.Size.Y/2+3,spot.Z)
     humanoid:EquipTool(axe)
-    if not walkTo(spot,needed) then return "path blocked" end
-    if (root.Position-origin).Magnitude > Trees.Reach and not walkTo(spot-delta.Unit*3,needed) then return "out of range" end
+    local function approach(point)
+        if fruitRoute then return STATE.routeFruit(point,index,needed) end
+        return walkTo(point,needed)
+    end
+    if not approach(spot) then return "path blocked" end
+    if (root.Position-origin).Magnitude > Trees.Reach and not approach(spot-delta.Unit*3) then return "out of range" end
     local seen = {}
     if not puddlesPriority() then
         local folder = workspace:FindFirstChild("GroundFruits")
@@ -2826,7 +3446,7 @@ local function chopFruitTree(plot, tree, index)
         return true
     end
     status("Chopping "..(tree:GetAttribute("Mutation") or "Normal").." "..Trees.Zones[index].Fruit)
-    local outcome,origin,id,seen=STATE.cutTree(tree,index,axe,humanoid,root,chopNeeded,45)
+    local outcome,origin,id,seen=STATE.cutTree(tree,index,axe,humanoid,root,chopNeeded,45,true)
     if outcome=="cut" or outcome=="unconfirmed" then
         if outcome=="cut" then state.TreesChopped+=1 end
         return STATE.collectAfterChop(plot,index,origin,id,seen)
