@@ -22,10 +22,14 @@ local follow = options.follow == true
 -- Match the main script's agent size and waypoint spacing. Bound retries and stop
 -- after two seconds with less than one stud of improvement on the current step.
 local AGENT = {AgentRadius=2, AgentHeight=5, AgentCanJump=true, WaypointSpacing=10}
-local WAYPOINT_REACH, PROGRESS, STALL_SECONDS, REPLAN_LIMIT = 2.2, 1, 2, 2
+local WIDE_AGENT = {AgentRadius=4, AgentHeight=5, AgentCanJump=true, WaypointSpacing=10}
+local WAYPOINT_REACH, PROGRESS, STALL_SECONDS, REPLAN_LIMIT = 2.2, 1, 2, 6
+-- The tree-only sweep adds padding to the standard agent radius.
+local TREE_CLEARANCE, AVOID_CLEARANCE, AVOID_SECONDS = 3, 4.5, 14
+local ESCAPE_SECONDS = 1.1
 local WAIT_FOR_FRUIT, RETURN_LIMIT = 90, 180
--- Keep distant requests short enough for client streaming. Stop after 40 legs.
-local CHECKPOINT_TRIGGER, CHECKPOINT_MAX, MAX_LEGS = 180, 155, 40
+-- Keep distant requests short enough for client streaming, with room for retries.
+local CHECKPOINT_TRIGGER, CHECKPOINT_MAX, MAX_LEGS = 180, 155, 80
 -- Longer legs still use Roblox waypoints. Reject large detours and jumps
 -- on lookahead legs, then let the original short checkpoint planner handle them.
 local LOOKAHEAD_MAX_DISTANCE = 520
@@ -64,6 +68,58 @@ local function horizontal(a,b)
     return Vector3.new(a.X-b.X,0,a.Z-b.Z).Magnitude
 end
 
+local function treeFolders()
+    local lobby = workspace:FindFirstChild("Lobby")
+    local zones = lobby and lobby:FindFirstChild("TreeZones")
+    local folders = {}
+    for _, zone in ipairs(zones and zones:GetChildren() or {}) do
+        local trees = zone:FindFirstChild("Trees")
+        if trees then table.insert(folders,trees) end
+    end
+    return folders
+end
+
+local function queryFilter(params, included, group)
+    params.FilterType = Enum.RaycastFilterType.Include
+    params.FilterDescendantsInstances = included
+    params.RespectCanCollide = true
+    params.CollisionGroup = group
+    return params
+end
+
+local function treeHit(params, from, to, radius)
+    if not params or (to-from).Magnitude < 0.05 then return nil end
+    return workspace:Spherecast(from+Vector3.new(0,1,0),radius,to-from,params)
+end
+
+local function routeBlock(origin, steps, clearance)
+    if not clearance.trees and not clearance.avoid and #clearance.spots==0 then return nil end
+    local from = origin
+    for _, step in ipairs(steps) do
+        local to = step.Position
+        if treeHit(clearance.avoid,from,to,AVOID_CLEARANCE) then return "recently blocked trunk" end
+        local delta = Vector3.new(to.X-from.X,0,to.Z-from.Z)
+        for _, part in ipairs(clearance.parts) do
+            local offset = Vector3.new(from.X-part.Position.X,0,from.Z-part.Position.Z)
+            -- Spherecasts skip initial overlap. Reject following a blocked
+            -- trunk inward even when the cast starts inside its padding.
+            if math.abs(from.Y+1-part.Position.Y)<=part.Size.Y/2+AVOID_CLEARANCE
+                and offset.Magnitude<=math.max(part.Size.X,part.Size.Z)/2+AVOID_CLEARANCE
+                and offset:Dot(delta)<0 then return "recently blocked trunk" end
+        end
+        for _, spot in ipairs(clearance.spots) do
+            local offset = Vector3.new(from.X-spot.X,0,from.Z-spot.Z)
+            -- Allow escape away from an approach the character already occupies.
+            if delta.Magnitude>0.05 and offset:Dot(delta)<0 then
+                local fraction = math.clamp(-offset:Dot(delta)/delta:Dot(delta),0,1)
+                if (offset+delta*fraction).Magnitude<3 then return "recently stalled approach" end
+            end
+        end
+        if treeHit(clearance.trees,from,to,TREE_CLEARANCE) then return "tree/trunk clearance" end
+        from = to
+    end
+end
+
 local function secured(fruit, uid)
     local tools = {}
     local function scan(container)
@@ -80,8 +136,8 @@ local function secured(fruit, uid)
     return tools
 end
 
-local function pathTo(startPoint, goal)
-    local path = Pathfinding:CreatePath(AGENT)
+local function pathTo(startPoint, goal, agent)
+    local path = Pathfinding:CreatePath(agent)
     local ok, steps, reason = pcall(function()
         path:ComputeAsync(startPoint,goal)
         if path.Status ~= Enum.PathStatus.Success then return nil,tostring(path.Status) end
@@ -94,13 +150,21 @@ local function pathTo(startPoint, goal)
     return steps
 end
 
-local function candidate(name, origin, destinations, active)
+local function candidate(name, origin, destinations, active, clearance)
     local distance, previous, waypoints = 0,origin,{}
     for _, goal in ipairs(destinations) do
         if not active() then return nil,"planning stopped" end
-        local steps, reason = pathTo(previous,goal)
+        local steps, reason = pathTo(previous,goal,AGENT)
         if not active() then return nil,"planning stopped" end
         if not steps then return nil,reason end
+        local blocked = routeBlock(previous,steps,clearance)
+        if blocked then
+            steps = pathTo(previous,goal,WIDE_AGENT)
+            if not active() then return nil,"planning stopped" end
+            if not steps then return nil,blocked end
+            blocked = routeBlock(previous,steps,clearance)
+            if blocked then return nil,blocked end
+        end
         for _, step in ipairs(steps) do
             local position = step.Position
             if (position-previous).Magnitude > 0.05 then
@@ -113,7 +177,7 @@ local function candidate(name, origin, destinations, active)
     return {name=name,distance=distance,waypoints=waypoints}
 end
 
-local function plan(origin, center, axis, depth, speed, preferEntrance, active)
+local function plan(origin, center, axis, depth, speed, preferEntrance, active, clearance)
     local goal = center-axis*depth
     local plans = {{name="direct navigation",points={goal}}}
     if (origin-center):Dot(axis)>12 then
@@ -122,7 +186,7 @@ local function plan(origin, center, axis, depth, speed, preferEntrance, active)
     if preferEntrance and #plans>1 then plans[1],plans[2]=plans[2],plans[1] end
     local best
     for _, spec in ipairs(plans) do
-        local route, reason = candidate(spec.name,origin,spec.points,active)
+        local route, reason = candidate(spec.name,origin,spec.points,active,clearance)
         if not active() then return nil end
         if route then
             print(string.format("[Return Test] %s | %.1f studs | ~%.1fs at current WalkSpeed",route.name,route.distance,route.distance/speed))
@@ -136,7 +200,7 @@ local function plan(origin, center, axis, depth, speed, preferEntrance, active)
     return best,goal
 end
 
-local function planLookahead(origin, loadedZones, currentZone, maxSpan, active)
+local function planLookahead(origin, loadedZones, currentZone, maxSpan, active, clearance)
     local skipped = {}
     for _, span in ipairs(LOOKAHEAD_SPANS) do
         if span>maxSpan or span>=currentZone then continue end
@@ -149,7 +213,7 @@ local function planLookahead(origin, loadedZones, currentZone, maxSpan, active)
         elseif target.gain < (span==1 and 22 or 28) or target.distance > LOOKAHEAD_MAX_DISTANCE then
             reason = "outside lookahead range"
         else
-            local route, failure = candidate(target.name,origin,{target.point},active)
+            local route, failure = candidate(target.name,origin,{target.point},active,clearance)
             if not active() then return nil end
             if not route then
                 reason = failure
@@ -179,7 +243,7 @@ local function planLookahead(origin, loadedZones, currentZone, maxSpan, active)
     end
 end
 
-local function planCheckpoint(origin, center, axis, rotate, maxSpan, active)
+local function planCheckpoint(origin, center, axis, rotate, maxSpan, active, clearance)
     local lobby = workspace:FindFirstChild("Lobby")
     local zones = lobby and lobby:FindFirstChild("TreeZones")
     local depth = (origin-center):Dot(axis)
@@ -206,7 +270,7 @@ local function planCheckpoint(origin, center, axis, rotate, maxSpan, active)
         end
     end
     if maxSpan>0 and currentZone and nearest <= CHECKPOINT_MAX then
-        local route, goal = planLookahead(origin,loadedZones,currentZone,maxSpan,active)
+        local route, goal = planLookahead(origin,loadedZones,currentZone,maxSpan,active,clearance)
         if route then return route,goal end
     end
     if not active() then return nil end
@@ -234,7 +298,7 @@ local function planCheckpoint(origin, center, axis, rotate, maxSpan, active)
     end
     local best, goal, bestScore
     for _, nextStop in ipairs(candidates) do
-        local route = candidate(nextStop.name,origin,{nextStop.point},active)
+        local route = candidate(nextStop.name,origin,{nextStop.point},active,clearance)
         if not active() then return nil end
         if route and route.distance<=CHECKPOINT_MAX*1.6 then
             local score = route.distance + horizontal(nextStop.point,center)
@@ -268,6 +332,28 @@ local function runTest()
     local uid = type(pending) == "table" and pending.Fruit == fruit and pending.Uid or nil
     local known = secured(fruit,uid)
     local deadline = os.clock()+RETURN_LIMIT
+    local avoidedParts, avoidedSpots = {}, {}
+    local function routeClearance()
+        local folders, parts, spots = treeFolders(), {}, {}
+        local now = os.clock()
+        for part, untilTime in pairs(avoidedParts) do
+            if now>=untilTime or not part.Parent then avoidedParts[part] = nil
+            else table.insert(parts,part) end
+        end
+        for index=#avoidedSpots,1,-1 do
+            local spot = avoidedSpots[index]
+            if now>=spot.untilTime then table.remove(avoidedSpots,index)
+            else table.insert(spots,spot.position) end
+        end
+        local group = root.CollisionGroup
+        return {
+            folders=folders,
+            parts=parts,
+            trees=#folders>0 and queryFilter(RaycastParams.new(),folders,group) or nil,
+            avoid=#parts>0 and queryFilter(RaycastParams.new(),parts,group) or nil,
+            spots=spots,
+        }
+    end
     local function safeSide(position)
         local delta = position-center
         return delta:Dot(axis) <= -16 and math.abs(delta:Dot(sideways)) <= 20
@@ -297,11 +383,12 @@ local function runTest()
         return safeSide(root.Position) and "Arrived on the safe side | secured inventory not confirmed"
             or "Fruit stopped being carried before reaching the safe side"
     end
-    local function walk(route, onStart)
+    local function walk(route, onStart, stallSeconds, forceJump)
         for index, step in ipairs(route.waypoints) do
             if not stillCarrying() then return false,"carry ended, curtain closed, or test stopped" end
             if horizontal(root.Position,step.Position) <= WAYPOINT_REACH then continue end
-            if step.Action == Enum.PathWaypointAction.Jump then human.Jump = true end
+            if forceJump or step.Action == Enum.PathWaypointAction.Jump then human.Jump = true end
+            forceJump = false
             human:MoveTo(step.Position)
             if onStart then
                 onStart()
@@ -311,10 +398,15 @@ local function runTest()
             while stillCarrying() do
                 local distance, now = horizontal(root.Position,step.Position),os.clock()
                 if distance <= WAYPOINT_REACH then break end
+                if player.GameplayPaused then
+                    progressAt = now
+                    task.wait(0.05)
+                    continue
+                end
                 if distance < best-PROGRESS then best,progressAt=distance,now end
-                if now-progressAt >= STALL_SECONDS then
+                if now-progressAt >= (stallSeconds or STALL_SECONDS) then
                     human:MoveTo(root.Position)
-                    return false,"stalled at waypoint "..index
+                    return false,"stalled at waypoint "..index,step.Position
                 end
                 if now>=refreshAt then human:MoveTo(step.Position); refreshAt=now+4 end
                 task.wait(0.05)
@@ -323,14 +415,61 @@ local function runTest()
         return stillCarrying(), "route interrupted"
     end
 
+    local function recover(blockedPoint, attempt)
+        local origin = root.Position
+        local approach = Vector3.new(blockedPoint.X-origin.X,0,blockedPoint.Z-origin.Z)
+        if approach.Magnitude<0.05 then return end
+        local forward = approach.Unit
+        local side = Vector3.new(-forward.Z,0,forward.X)
+        local clearance = routeClearance()
+        local hit = treeHit(clearance.trees,origin,origin+forward*8,TREE_CLEARANCE)
+        local trunk = hit and hit.Instance
+        if not trunk and #clearance.folders>0 then
+            local overlap = queryFilter(OverlapParams.new(),clearance.folders,root.CollisionGroup)
+            local nearest = math.huge
+            for _, part in ipairs(workspace:GetPartBoundsInRadius(origin,TREE_CLEARANCE,overlap)) do
+                local distance = (part.Position-origin).Magnitude
+                if distance<nearest then trunk, nearest = part, distance end
+            end
+        end
+        if trunk then
+            avoidedParts[trunk] = os.clock()+AVOID_SECONDS
+            print("[Return Test] TRUNK | possible collision at "..trunk.Name.." | temporarily avoiding it")
+        else
+            table.insert(avoidedSpots,{position=origin+forward*math.min(5,horizontal(origin,blockedPoint)),untilTime=os.clock()+AVOID_SECONDS})
+            print("[Return Test] RECOVERY | obstacle not identified | avoiding the stalled approach")
+        end
+        clearance = routeClearance()
+        local left = {name="strafe left",offset=side*7-forward*3}
+        local right = {name="strafe right",offset=side*(-7)-forward*3}
+        local back = {name="step back",offset=forward*(-7)}
+        local jump = {name="jump and step back",offset=forward*(-7),jump=true}
+        local escapes = attempt%2==1 and {left,right,back,jump} or {right,left,back,jump}
+        for _, escape in ipairs(escapes) do
+            if not stillCarrying() then return end
+            local start = root.Position
+            local route = candidate(escape.name,start,{start+escape.offset},stillCarrying,clearance)
+            if route and route.distance<=18 then
+                print("[Return Test] RECOVERY | "..escape.name)
+                walk(route,nil,ESCAPE_SECONDS,escape.jump)
+                if horizontal(start,root.Position)>=3 then
+                    print("[Return Test] RECOVERY | cleared the approach; rerouting")
+                    return
+                end
+            end
+        end
+        print("[Return Test] RECOVERY | local escape failed; trying another route")
+    end
+
     local function chooseRoute(origin, depth, maxSpan, recovering, active)
+        local clearance = routeClearance()
         local distance = horizontal(origin,center-axis*depth)
         if distance <= CHECKPOINT_TRIGGER then
-            local route, goal = plan(origin,center,axis,depth,math.max(1,human.WalkSpeed),recovering,active)
+            local route, goal = plan(origin,center,axis,depth,math.max(1,human.WalkSpeed),recovering,active,clearance)
             if route then return route,goal,false end
         end
         if not active() then return nil end
-        local route, goal = planCheckpoint(origin,center,axis,recovering,maxSpan,active)
+        local route, goal = planCheckpoint(origin,center,axis,recovering,maxSpan,active,clearance)
         return route,goal,route~=nil
     end
 
@@ -359,20 +498,30 @@ local function runTest()
     local stalls = 0
     local maxSpan = 10
     local pendingRoute
+    local lastFailure = "no route made sufficient progress"
+    local waitedForClearanceExpiry = false
     for leg=1,MAX_LEGS do
         if not stillCarrying() or stalls>REPLAN_LIMIT then break end
+        while follow and stillCarrying() and player.GameplayPaused do task.wait(0.1) end
+        if not stillCarrying() then break end
         local origin = root.Position
         local route, goal, checkpoint
         if pendingRoute then
             local job = pendingRoute
             pendingRoute = nil
             job.discarded = true
-            if job.route and horizontal(origin,job.origin)<=HANDOFF_RADIUS
-                and math.abs(origin.Y-job.origin.Y)<=HANDOFF_HEIGHT then
-                route, goal, checkpoint = job.route, job.goal, job.checkpoint
-                print("[Return Test] PREFETCH | Handoff: "..route.name)
-            else
-                local reason = job.route and "position changed" or job.reason or "route not ready"
+            local reason = job.reason or "route not ready"
+            if job.route then
+                reason = "position changed"
+                if horizontal(origin,job.origin)<=HANDOFF_RADIUS and math.abs(origin.Y-job.origin.Y)<=HANDOFF_HEIGHT then
+                    reason = routeBlock(origin,job.route.waypoints,routeClearance())
+                    if not reason then
+                        route, goal, checkpoint = job.route, job.goal, job.checkpoint
+                        print("[Return Test] PREFETCH | Handoff: "..route.name)
+                    end
+                end
+            end
+            if not route then
                 print("[Return Test] PREFETCH | Replanning from current position: "..reason)
             end
         end
@@ -381,11 +530,26 @@ local function runTest()
         end
         if not running() then return "Stopped" end
         if not route then
-            stalls += 1
-            maxSpan = 0
-            print("[Return Test] No route on leg "..leg .. " | refreshing after streamed geometry settles")
-            if follow and stalls<=REPLAN_LIMIT then task.wait(1) end
             if not follow then return "No walkable route found" end
+            if player.GameplayPaused then continue end
+            stalls += 1
+            maxSpan = maxSpan>3 and 3 or 1
+            lastFailure = "no walkable route with obstacle clearance"
+            if stalls<=REPLAN_LIMIT then
+                print(string.format("[Return Test] No route on leg %d | retry %d/%d | fallback to tier %s",leg,stalls,REPLAN_LIMIT,maxSpan==3 and "2-3" or "1"))
+                local retryAt = os.clock()+1
+                -- Before the final no-route check, let transient exclusions
+                -- expire once. The regular trunk padding still applies.
+                if stalls==REPLAN_LIMIT and not waitedForClearanceExpiry then
+                    waitedForClearanceExpiry = true
+                    for _, untilTime in pairs(avoidedParts) do retryAt = math.max(retryAt,untilTime) end
+                    for _, spot in ipairs(avoidedSpots) do retryAt = math.max(retryAt,spot.untilTime) end
+                    if retryAt-os.clock()>1 then
+                        print("[Return Test] RECOVERY | waiting for temporary exclusions to expire before the final retry")
+                    end
+                end
+                while stillCarrying() and os.clock()<retryAt do task.wait(0.1) end
+            end
         elseif not follow then
             if not stillCarrying() then return "Carry or curtain state changed during planning" end
             if horizontal(origin,root.Position)>4 then return "Starting position changed. Stand still and rerun." end
@@ -401,10 +565,11 @@ local function runTest()
             if checkpoint and leg<MAX_LEGS then
                 onStart = function() pendingRoute = prefetchNext(route,depth) end
             end
-            local reached, reason = walk(route,onStart)
+            local reached, reason, blockedPoint = walk(route,onStart)
             if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
             if reached and checkpoint and (origin-root.Position):Dot(axis) >= 18 and not safeSide(root.Position) then
                 stalls = 0
+                waitedForClearanceExpiry = false
                 maxSpan = 10
                 -- Only retain the original streaming pause if prefetch could not
                 -- already provide the next validated route.
@@ -420,21 +585,27 @@ local function runTest()
                 local result = waitForDelivery()
                 if result ~= "Still carrying" then return result end
                 stalls += 1
+                lastFailure = "fruit remained carried after reaching the safe side"
                 if depth == 18 then
                     depth = 34
                     print("[Return Test] Still carrying. Checking the deeper lobby waypoint.")
                 end
             elseif not reached then
+                if not stillCarrying() then break end
                 stalls += 1
-                local span = route.lookaheadSpan or 0
-                maxSpan = span>=5 and 3 or span>=2 and 1 or 0
+                lastFailure = reason
+                local span = route.lookaheadSpan or maxSpan
+                maxSpan = span>=5 and 3 or 1
                 print("[Return Test] Replan | "..reason)
-                if maxSpan>0 then
-                    print("[Return Test] LOOKAHEAD | blocked; fallback to tier "..(maxSpan==3 and "2-3" or "1"))
+                print("[Return Test] LOOKAHEAD | blocked; fallback to tier "..(maxSpan==3 and "2-3" or "1"))
+                if blockedPoint and stalls<=REPLAN_LIMIT then
+                    recover(blockedPoint,stalls)
+                    if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
                 end
             else
                 stalls += 1
-                maxSpan = 0
+                maxSpan = 1
+                lastFailure = "route made too little inward progress"
                 print("[Return Test] Route ended without enough inward progress. Replanning.")
             end
         end
@@ -444,7 +615,16 @@ local function runTest()
     end
     if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
     if not running() then return "Stopped" end
-    return "Return stopped before delivery. Fruit may still be carried."
+    if not sameCharacter() then return "Character changed before delivery" end
+    if curtainClosed() then return "Curtain closed before delivery" end
+    if os.clock()>=deadline then
+        return player.GameplayPaused and "Timed out waiting for map streaming" or "Return timed out before delivery"
+    end
+    if player:GetAttribute("CarriedFruit")~=fruit then return "Carried fruit changed before delivery" end
+    if stalls>REPLAN_LIMIT then
+        return string.format("Safe zone not reached after %d retries | %s",REPLAN_LIMIT,lastFailure)
+    end
+    return "Route-leg limit reached before delivery | "..lastFailure
 end
 
 local ok, result = pcall(runTest)
