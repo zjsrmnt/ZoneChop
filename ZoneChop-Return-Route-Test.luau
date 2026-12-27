@@ -25,6 +25,7 @@ local AGENT = {AgentRadius=2, AgentHeight=5, AgentCanJump=true, WaypointSpacing=
 local RECOVERY_AGENT = {AgentRadius=3, AgentHeight=5, AgentCanJump=true, WaypointSpacing=8}
 local WAYPOINT_REACH, PROGRESS, STALL_SECONDS, REPLAN_LIMIT = 2.2, 1, 2, 2
 local WAIT_FOR_FRUIT, RETURN_LIMIT = 90, 180
+local CLEARANCE_WAIT, CLEARANCE_DISTANCE = 20, 6
 -- Keep distant requests short enough for client streaming. Stop after 40 legs.
 local CHECKPOINT_TRIGGER, CHECKPOINT_MAX, MAX_LEGS = 235, 205, 40
 local completedLegs, recoveryCount, startedAt = 0, 0, nil
@@ -282,8 +283,22 @@ local function runTest()
     local depth = 18
     startedAt = os.clock()
     local stalls = 0
+    local usedManualClearance = false
     for leg=1,MAX_LEGS do
-        if not stillCarrying() or stalls>REPLAN_LIMIT then break end
+        if not stillCarrying() then break end
+        if stalls > REPLAN_LIMIT then
+            if not follow or usedManualClearance then break end
+            usedManualClearance = true
+            local stuckAt = root.Position
+            local waitUntil = math.min(deadline,os.clock()+CLEARANCE_WAIT)
+            human:MoveTo(stuckAt)
+            print("[Return Test] WAITING FOR CLEARANCE | Move about 6 studs into the open path to resume.")
+            while stillCarrying() and os.clock() < waitUntil
+                and horizontal(stuckAt,root.Position) < CLEARANCE_DISTANCE do task.wait(0.15) end
+            if not stillCarrying() or horizontal(stuckAt,root.Position)<CLEARANCE_DISTANCE then break end
+            stalls = 1 -- Keep wider recovery routes active for the first resumed leg.
+            print("[Return Test] CLEARANCE DETECTED | Replanning from your new position.")
+        end
         local origin = root.Position
         local target = center-axis*depth
         local speed = math.max(1,human.WalkSpeed)
@@ -348,7 +363,7 @@ local function runTest()
     if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
     if not running() then return "Stopped" end
     if curtainClosed() then return "STOPPED | Curtain closed before delivery. Fruit may still be carried." end
-    if stalls > REPLAN_LIMIT then return "STOPPED | Recovery limit reached. Fruit may still be carried." end
+    if stalls > REPLAN_LIMIT then return "STOPPED | Recovery limit reached and clearance did not resume the route. Fruit may still be carried." end
     return "STOPPED | Return ended before delivery. Fruit may still be carried."
 end
 
