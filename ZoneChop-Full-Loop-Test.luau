@@ -63,6 +63,7 @@ toggle.TextColor3 = Color3.fromRGB(16,29,38)
 Instance.new("UICorner",toggle).CornerRadius = UDim.new(0,9)
 local close = control("TextButton",218,8,36,46,"×",23)
 local zoneOnly = false
+local refreshChecklist
 local zoneButton = control("TextButton",12,62,230,36,"Chop Zone 28   •   OFF",14)
 zoneButton.BackgroundTransparency = 0
 zoneButton.BackgroundColor3 = Color3.fromRGB(49,62,82)
@@ -100,6 +101,7 @@ zoneButton.Activated:Connect(function()
     zoneButton.BackgroundColor3 = zoneOnly and Color3.fromRGB(19,112,94) or Color3.fromRGB(49,62,82)
     title.Text = zoneOnly and "Zone 28 only" or options.furthest and "Furthest tree" or "Nearest tree"
     print("[Mode] "..title.Text)
+    if refreshChecklist then refreshChecklist() end
 end)
 toggle.Activated:Connect(function()
     if pausedAt then
@@ -808,7 +810,7 @@ local function cycles()
     local ZONE_COUNT = 29
     local lobby = workspace:FindFirstChild("Lobby")
     local zones = lobby and lobby:FindFirstChild("TreeZones")
-    while not zones and running() do
+    while not zones and environment.ZoneChopReturnRouteTest==run do
         status.Text="Loading TreeZones"
         lobby=workspace:FindFirstChild("Lobby")
         zones=lobby and lobby:FindFirstChild("TreeZones")
@@ -816,7 +818,6 @@ local function cycles()
     end
     
     local mainState = environment.ChopTreeMossEggAuto
-    if not running() then warn("[Full Loop] Pause main automation before starting."); return end
     local settings = type(mainState) == "table" and mainState.Settings
     if type(settings) ~= "table" and type(readfile) == "function" then
         local ok, saved = pcall(function()
@@ -847,6 +848,75 @@ local function cycles()
         return ok and result or nil
     end
     local catalogue, config = loadModule("Trees"), loadModule("Config")
+    -- Keep the test selection separate from saved zone settings.
+    local testFilter = table.clone(filters[28] or {all=true})
+    local names, seen, rows = {}, {}, {}
+    local function addName(name)
+        if type(name)~="string" then return end
+        local key=clean(name)
+        if key=="" or key=="all" or key=="none" or seen[key] or name:find(",") then return end
+        seen[key]=true
+        table.insert(names,name)
+    end
+    for _,name in ipairs({"Normal","Giant","Glitched","Divine","Nebula","Astral","Candy Cane","Jolly","Electric","Bloom","Frozen"}) do addName(name) end
+    for _,source in ipairs({config or {},catalogue or {}}) do
+        for field,list in pairs(source) do
+            if type(field)=="string" and field:lower():match("mutations$") and type(list)=="table" then
+                for key,item in pairs(list) do
+                    if type(item)=="table" and (item.Name or item.Mutation) then addName(item.Name or item.Mutation)
+                    elseif type(key)=="string" and key:match("^%u") and not key:find("_") then addName(key)
+                    elseif type(key)=="number" then addName(item) end
+                end
+            end
+        end
+    end
+    for key in pairs(testFilter) do addName(key) end
+    local header=control("TextButton",12,102,230,32,"",14)
+    local all=control("TextButton",12,134,114,30,"Select all",13)
+    local none=control("TextButton",128,134,114,30,"Clear all",13)
+    local list=Instance.new("ScrollingFrame")
+    list.Position=UDim2.fromOffset(12,166)
+    list.Size=UDim2.fromOffset(230,128)
+    list.CanvasSize=UDim2.fromOffset(0,#names*32)
+    list.ScrollBarThickness=4
+    list.BackgroundTransparency=1
+    list.BorderSizePixel=0
+    list.Parent=panel
+    local expanded=false
+    refreshChecklist=function()
+        local open=zoneOnly and expanded
+        header.Visible=zoneOnly
+        list.Visible=open
+        all.Visible=open
+        none.Visible=open
+        panel.Size=UDim2.fromOffset(254,open and 304 or zoneOnly and 140 or 108)
+        local count=0
+        for key,row in pairs(rows) do
+            local checked=testFilter.all or testFilter[key]
+            if checked then count+=1 end
+            row.button.Text=(checked and "  [x]  " or "  [ ]  ")..row.name
+            row.button.TextColor3=checked and Color3.fromRGB(105,227,185) or Color3.fromRGB(191,203,221)
+        end
+        header.Text=string.format("Mutations  %d/%d    %s",count,#names,open and "−" or "+")
+    end
+    for i,name in ipairs(names) do
+        local key=clean(name)
+        local button=control("TextButton",0,(i-1)*32,222,32,"",14)
+        button.TextXAlignment=Enum.TextXAlignment.Left
+        button.Parent=list
+        rows[key]={button=button,name=name}
+        button.Activated:Connect(function()
+            if testFilter.all then testFilter=table.clone(seen) end
+            testFilter.none=nil
+            testFilter[key]=not testFilter[key] or nil
+            if not next(testFilter) then testFilter.none=true end
+            refreshChecklist()
+        end)
+    end
+    header.Activated:Connect(function() expanded=not expanded; refreshChecklist() end)
+    all.Activated:Connect(function() testFilter={all=true}; refreshChecklist() end)
+    none.Activated:Connect(function() testFilter={none=true}; refreshChecklist() end)
+    refreshChecklist()
     local fruitByZone = {}
     for index, info in ipairs(catalogue and catalogue.Zones or {}) do
         if type(info.Fruit) == "string" then
@@ -856,7 +926,7 @@ local function cycles()
     end
     
     local function matches(object, index)
-        local enabled = filters[index]
+        local enabled = zoneOnly and index==28 and testFilter or filters[index]
         if not enabled then return false, "checklist unavailable" end
         if enabled.none then return false, "zone checklist is set to None" end
         local fruit = object:GetAttribute("Fruit")
@@ -916,14 +986,14 @@ local function cycles()
     end
     local function selectTree(root)
         local best, distance
-        if not hasChecklist then return nil,"Load saved checklist" end
+        if not zoneOnly and not hasChecklist then return nil,"Load saved checklist" end
         if not zoneOnly and not next(selected) then return nil,"No zones selected" end
         local reason, travelIndex
         for index=1,ZONE_COUNT do
             if zoneOnly and index~=28 or not zoneOnly and not selected[index] then continue end
             local eligible, why = allowed(index)
             if not eligible then reason=reason or why; continue end
-            if filters[index].none then reason="Checklist set to None"; continue end
+            if (zoneOnly and testFilter or filters[index]).none then reason="Select mutations"; continue end
             local zone = zones:FindFirstChild("Zone"..index)
             local folder = zone and zone:FindFirstChild("Trees")
             local trees = folder and folder:GetChildren() or {}
