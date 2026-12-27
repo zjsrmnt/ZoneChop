@@ -85,6 +85,8 @@ end
 local treeData, sourceZones, knownDrops = {}, {}, {}
 local coverage, nextZone, ticks = {}, 1, 0
 local nextRouteAt = 0
+local latestRouteStatus = "Waiting for the first check"
+local lastRouteReport
 local function snapshotZone(index)
     local zone = zones:FindFirstChild("Zone" .. index)
     local folder = zone and zone:FindFirstChild("Trees")
@@ -207,9 +209,10 @@ end
 local function reportRoute(candidates)
     local character = player.Character
     local root = character and character:FindFirstChild("HumanoidRootPart")
-    if not root then return end
+    if not root then latestRouteStatus = "Character unavailable"; return end
     if #candidates == 0 then
-        print("[Route Test] No eligible dropped fruit. Waiting for a checklist match.")
+        latestRouteStatus = hasChecklist and "No eligible dropped fruit" or "ZoneChop checklist unavailable"
+        print("[Route Test] " .. latestRouteStatus)
         return
     end
     local origin = root.Position
@@ -226,7 +229,8 @@ local function reportRoute(candidates)
         local range = target.prompt.MaxActivationDistance
         local route, reason = pathLength(origin,target.goal,range)
         if player.Character ~= character or (root.Position-origin).Magnitude > 4 then
-            print("[Route Test] Starting position changed. Waiting for the next check.")
+            latestRouteStatus = "Starting position changed. Stand still for the next check."
+            print("[Route Test] " .. latestRouteStatus)
             return
         end
         if not stillEligible(target) or (promptPosition(target)-target.goal).Magnitude > 1 then
@@ -241,14 +245,18 @@ local function reportRoute(candidates)
         end
         task.wait(0.05)
     end
-    if player.Character ~= character or (root.Position-origin).Magnitude > 4 then return end
+    if player.Character ~= character or (root.Position-origin).Magnitude > 4 then
+        latestRouteStatus = "Starting position changed. Stand still for the next check."
+        return
+    end
     for _, target in ipairs(candidates) do
         local route = target.route
         if route and stillEligible(target) and (promptPosition(target)-target.goal).Magnitude <= 1
             and (not winner or route.length < winner.route.length) then winner=target end
     end
     if not winner then
-        print(string.format("[Route Test] No current walkable result among %d tested targets",tried))
+        latestRouteStatus = string.format("No current walkable result among %d tested targets",tried)
+        print("[Route Test] " .. latestRouteStatus)
         return
     end
     local points = {}
@@ -256,7 +264,9 @@ local function reportRoute(candidates)
         local p = waypoint.Position
         table.insert(points,string.format("(%.1f, %.1f, %.1f)",p.X,p.Y,p.Z))
     end
-    print(string.format("[Route Test] BEST WALKABLE | %s | %.1f studs | tested %d/%d matches",winner.caption,winner.route.length,tried,#candidates))
+    latestRouteStatus = string.format("BEST WALKABLE | %s | %.1f studs | tested %d/%d matches",winner.caption,winner.route.length,tried,#candidates)
+    lastRouteReport = latestRouteStatus .. "\nWaypoints | " .. table.concat(points," -> ")
+    print("[Route Test] " .. latestRouteStatus)
     for index=1,#points,8 do
         print(string.format("[Route Test] Waypoints %d-%d | %s",index,math.min(index+7,#points),
             table.concat(points," -> ",index,math.min(index+7,#points))))
@@ -297,5 +307,5 @@ repeat
     task.wait(0.25)
 until os.clock() >= deadline
 reportCoverage()
-print("[Field Scan] FINISHED.")
+print("[Route Test] FINISHED | " .. latestRouteStatus .. "\nLast successful route during this run:\n" .. (lastRouteReport or "None found."))
 
