@@ -22,6 +22,7 @@ local follow = options.follow == true
 -- Match the main script's agent size and waypoint spacing. Bound retries and stop
 -- after two seconds with less than one stud of improvement on the current step.
 local AGENT = {AgentRadius=2, AgentHeight=5, AgentCanJump=true, WaypointSpacing=10}
+local RECOVERY_AGENT = {AgentRadius=3, AgentHeight=5, AgentCanJump=true, WaypointSpacing=8}
 local WAYPOINT_REACH, PROGRESS, STALL_SECONDS, REPLAN_LIMIT = 2.2, 1, 2, 2
 local WAIT_FOR_FRUIT, RETURN_LIMIT = 90, 180
 -- Keep distant requests short enough for client streaming. Stop after 40 legs.
@@ -74,8 +75,8 @@ local function secured(fruit, uid)
     return tools
 end
 
-local function pathTo(startPoint, goal)
-    local path = Pathfinding:CreatePath(AGENT)
+local function pathTo(startPoint, goal, agent)
+    local path = Pathfinding:CreatePath(agent or AGENT)
     local ok, steps, reason = pcall(function()
         path:ComputeAsync(startPoint,goal)
         if path.Status ~= Enum.PathStatus.Success then return nil,tostring(path.Status) end
@@ -88,10 +89,10 @@ local function pathTo(startPoint, goal)
     return steps
 end
 
-local function candidate(name, origin, destinations)
+local function candidate(name, origin, destinations, agent)
     local distance, previous, waypoints = 0,origin,{}
     for _, goal in ipairs(destinations) do
-        local steps, reason = pathTo(previous,goal)
+        local steps, reason = pathTo(previous,goal,agent)
         if not steps then return nil,reason end
         for _, step in ipairs(steps) do
             local position = step.Position
@@ -115,7 +116,7 @@ local function plan(origin, center, axis, depth, speed, preferEntrance)
     local best
     for _, spec in ipairs(plans) do
         if not running() then return nil end
-        local route, reason = candidate(spec.name,origin,spec.points)
+        local route, reason = candidate(spec.name,origin,spec.points,preferEntrance and RECOVERY_AGENT or AGENT)
         if route then
             print(string.format("[Return Test] %s | %.1f studs | ~%.1fs at current WalkSpeed",route.name,route.distance,route.distance/speed))
             if not best or (not preferEntrance and route.distance < best.distance) then best=route end
@@ -169,7 +170,7 @@ local function planCheckpoint(origin, center, axis, speed, rotate)
     local best, goal, bestScore
     for _, nextStop in ipairs(candidates) do
         if not running() then return nil end
-        local route = candidate(nextStop.name,origin,{nextStop.point})
+        local route = candidate(nextStop.name,origin,{nextStop.point},rotate and RECOVERY_AGENT or AGENT)
         if route and route.distance<=CHECKPOINT_MAX*1.6 then
             -- Estimate travel cost per stud of inward progress, including planning overhead.
             local score = (route.distance + speed*0.25) / nextStop.gain
@@ -245,7 +246,7 @@ local function runTest()
                 if distance < best-PROGRESS then best,progressAt=distance,now end
                 if now-progressAt >= STALL_SECONDS then
                     human:MoveTo(root.Position)
-                    return false,"stalled at waypoint "..index
+                    return false,"stalled at waypoint "..index,step.Position
                 end
                 if now>=refreshAt then human:MoveTo(step.Position); refreshAt=now+4 end
                 task.wait(0.05)
@@ -254,7 +255,30 @@ local function runTest()
         return stillCarrying(), "route interrupted"
     end
 
-    if curtainClosed() then return "Curtain is closed. Test again while the forest entrance is open." end
+    -- After a stall, try a short navmesh-checked move off the stalled heading.
+    -- Two side options plus a backstep keep recovery bounded.
+    local function clearStall(blockedPoint)
+        if not stillCarrying() then return false end
+        local origin = root.Position
+        local direction = blockedPoint-origin
+        local flat = Vector3.new(direction.X,0,direction.Z)
+        if flat.Magnitude < 0.5 then return false end
+        local heading = flat.Unit
+        local nudge = Vector3.new(-heading.Z,0,heading.X)
+        for _, offset in ipairs({nudge*8-heading*3,nudge*(-8)-heading*3,heading*(-7)}) do
+            if not stillCarrying() then return false end
+            local route = candidate("clearance",origin,{origin+offset},AGENT)
+            if route and route.distance <= 20 then
+                print("[Return Test] Trying a short clearance move before replanning.")
+                local reached = walk(route)
+                if reached and horizontal(root.Position,origin)>=4 then return true end
+                if horizontal(root.Position,origin)>=4 then return true end
+            end
+        end
+        return false
+    end
+
+    if curtainClosed() then return "STOPPED | Curtain closed. No delivery confirmed." end
     local depth = 18
     startedAt = os.clock()
     local stalls = 0
@@ -291,7 +315,7 @@ local function runTest()
         else
             print(string.format("[Return Test] %s %d | %s | %.1f studs",checkpoint and "Checkpoint leg" or "Safe-zone leg",leg,route.name,route.distance))
             completedLegs += 1
-            local reached, reason = walk(route)
+            local reached, reason, blockedPoint = walk(route)
             if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
             if reached and checkpoint and (origin-root.Position):Dot(axis) >= 18 and not safeSide(root.Position) then
                 stalls = 0
@@ -309,6 +333,9 @@ local function runTest()
                 stalls += 1
                 recoveryCount += 1
                 print("[Return Test] Replan | "..reason)
+                if blockedPoint and stalls <= REPLAN_LIMIT and stillCarrying() and clearStall(blockedPoint) then
+                    print("[Return Test] Cleared the stall. Trying wider paths.")
+                end
             else
                 stalls += 1
                 print("[Return Test] Route ended without enough inward progress. Replanning.")
@@ -320,7 +347,9 @@ local function runTest()
     end
     if player:GetAttribute("CarriedFruit") == nil then return waitForDelivery() end
     if not running() then return "Stopped" end
-    return "Return stopped before delivery. Fruit may still be carried."
+    if curtainClosed() then return "STOPPED | Curtain closed before delivery. Fruit may still be carried." end
+    if stalls > REPLAN_LIMIT then return "STOPPED | Recovery limit reached. Fruit may still be carried." end
+    return "STOPPED | Return ended before delivery. Fruit may still be carried."
 end
 
 local ok, result = pcall(runTest)
