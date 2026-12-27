@@ -4,12 +4,13 @@ options = type(options) == "table" and options or {}
 local environment = type(getgenv) == "function" and getgenv() or _G
 local run = {}
 if options.stop then
+    local current = environment.ZoneChopReturnRouteTest
+    if current and current.closePanel then current.closePanel() end
     environment.ZoneChopReturnRouteTest = nil
     print("[Return Test] Stop requested.")
     return
 end
 if environment.ZoneChopReturnRouteTest then warn("Stop the active route test first."); return end
-environment.ZoneChopReturnRouteTest = run
 
 local Players = game:GetService("Players")
 local Pathfinding = game:GetService("PathfindingService")
@@ -19,6 +20,94 @@ if not player then return end
 local eggGame = storage:FindFirstChild("EggGame")
 local treeModule = eggGame and eggGame:FindFirstChild("Trees")
 local follow = true
+
+-- A single worker waits at the existing activity checks. Paused time does
+-- not count toward a stall, pickup, delivery or cycle timer.
+local pausedAt, pausedTime, resumeId = os.clock(), 0, 0
+local heldPrompt
+local function activeTime()
+    return (pausedAt or os.clock())-pausedTime
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "ZoneChopFullLoop"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 100
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(254,62)
+panel.Position = UDim2.new(0.5,-127,0,8)
+panel.BackgroundColor3 = Color3.fromRGB(23,29,42)
+panel.Parent = gui
+Instance.new("UICorner",panel).CornerRadius = UDim.new(0,12)
+local function control(class,x,y,width,height,caption,size)
+    local item = Instance.new(class)
+    item.BackgroundTransparency = 1
+    item.Size = UDim2.fromOffset(width,height)
+    item.Position = UDim2.fromOffset(x,y)
+    item.Text = caption
+    item.TextSize = size
+    item.Font = Enum.Font.GothamBold
+    item.TextColor3 = Color3.fromRGB(240,245,255)
+    item.Parent = panel
+    return item
+end
+local title = control("TextLabel",12,9,126,20,options.furthest and "Furthest tree" or "Nearest tree",15)
+local status = control("TextLabel",12,30,126,23,"Ready",12)
+title.TextXAlignment = Enum.TextXAlignment.Left
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.TextColor3 = Color3.fromRGB(177,198,222)
+status.TextWrapped = true
+local toggle = control("TextButton",141,10,76,42,"Run",16)
+toggle.BackgroundTransparency = 0
+toggle.TextColor3 = Color3.fromRGB(16,29,38)
+Instance.new("UICorner",toggle).CornerRadius = UDim.new(0,9)
+local close = control("TextButton",218,8,36,46,"×",23)
+local phaseName = "Ready"
+local function render()
+    toggle.Text = pausedAt and "Run" or "Pause"
+    toggle.BackgroundColor3 = pausedAt and Color3.fromRGB(105,227,185) or Color3.fromRGB(255,198,110)
+    status.Text = pausedAt and (phaseName=="Ready" and "Ready" or "Paused") or phaseName
+end
+local function stopMotion()
+    local character = player.Character
+    local human = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if human and root then
+        human.Jump = false
+        human:MoveTo(root.Position)
+    end
+    if heldPrompt then
+        local prompt = heldPrompt
+        heldPrompt = nil
+        pcall(function() prompt:InputHoldEnd() end)
+    end
+end
+function run.closePanel()
+    if environment.ZoneChopReturnRouteTest~=run then return end
+    environment.ZoneChopReturnRouteTest=nil
+    if not pausedAt then stopMotion() end
+    gui:Destroy()
+end
+close.Activated:Connect(run.closePanel)
+toggle.Activated:Connect(function()
+    if pausedAt then
+        local main = environment.ChopTreeMossEggAuto
+        if main and main.Settings and main.Settings.Enabled then
+            status.Text = "Pause main first"
+            return
+        end
+        pausedTime += os.clock()-pausedAt
+        pausedAt = nil
+        resumeId += 1
+    else
+        pausedAt = os.clock()
+        stopMotion()
+    end
+    render()
+end)
+render()
+gui.Parent = player:WaitForChild("PlayerGui")
+environment.ZoneChopReturnRouteTest = run
 
 -- Match the main script's agent size and waypoint spacing. Bound retries and stop
 -- after two seconds with less than one stud of improvement on the current step.
@@ -38,6 +127,7 @@ local LOOKAHEAD_SPANS = {10,9,8,7,6,5,3,2,1}
 local HANDOFF_RADIUS, HANDOFF_HEIGHT = 4, 8
 
 local function running()
+    while pausedAt and environment.ZoneChopReturnRouteTest==run do task.wait(0.05) end
     local main = environment.ChopTreeMossEggAuto
     return environment.ZoneChopReturnRouteTest == run and not (main and main.Settings and main.Settings.Enabled)
 end
@@ -360,7 +450,7 @@ local function navigate(destination, zone, needed, uid)
     local avoidedParts, avoidedSpots = {}, {}
     local function routeClearance()
         local folders, parts, spots = treeFolders(), {}, {}
-        local now = os.clock()
+        local now = activeTime()
         for part, untilTime in pairs(avoidedParts) do
             if now>=untilTime or not part.Parent then avoidedParts[part] = nil
             else table.insert(parts,part) end
@@ -397,7 +487,7 @@ local function navigate(destination, zone, needed, uid)
             and player:GetAttribute("CarriedFruit")==fruit and not curtainClosed()
     end
     local function waitForDelivery()
-        local limit = os.clock()+3
+        local limit = activeTime()+3
         repeat
             if not running() or not sameCharacter() then return "Return interrupted before confirmation" end
             if player:GetAttribute("CarriedFruit") == nil and safeSide(root.Position) then
@@ -406,7 +496,7 @@ local function navigate(destination, zone, needed, uid)
                 end
             end
             task.wait(0.1)
-        until os.clock()>=limit
+        until activeTime()>=limit
         if player:GetAttribute("CarriedFruit") ~= nil then return "Still carrying" end
         return safeSide(root.Position) and "Arrived on the safe side | secured inventory not confirmed"
             or "Fruit stopped being carried before reaching the safe side"
@@ -417,14 +507,19 @@ local function navigate(destination, zone, needed, uid)
             if horizontal(root.Position,step.Position) <= WAYPOINT_REACH then continue end
             if step.Action == Enum.PathWaypointAction.Jump then human.Jump = true end
             human:MoveTo(step.Position)
+            local movementId = resumeId
             if onStart then
                 onStart()
                 onStart = nil
             end
-            local best, progressAt, refreshAt = horizontal(root.Position,step.Position),os.clock(),os.clock()+4
+            local best, progressAt, refreshAt = horizontal(root.Position,step.Position),activeTime(),activeTime()+4
             while stillCarrying() do
-                local distance, now = horizontal(root.Position,step.Position),os.clock()
+                local distance, now = horizontal(root.Position,step.Position),activeTime()
                 if distance <= WAYPOINT_REACH then break end
+                if movementId~=resumeId then
+                    movementId, progressAt, refreshAt = resumeId, now, now+4
+                    human:MoveTo(step.Position)
+                end
                 if player.GameplayPaused then
                     progressAt = now
                     task.wait(0.05)
@@ -459,10 +554,10 @@ local function navigate(destination, zone, needed, uid)
             end
         end
         if trunk then
-            avoidedParts[trunk] = os.clock()+AVOID_SECONDS
+            avoidedParts[trunk] = activeTime()+AVOID_SECONDS
             print("[Return Test] TRUNK | possible collision at "..trunk.Name.." | temporarily avoiding it")
         else
-            table.insert(avoidedSpots,{position=origin+forward*math.min(5,horizontal(origin,blockedPoint)),untilTime=os.clock()+AVOID_SECONDS})
+            table.insert(avoidedSpots,{position=origin+forward*math.min(5,horizontal(origin,blockedPoint)),untilTime=activeTime()+AVOID_SECONDS})
             print("[Return Test] RECOVERY | obstacle not identified | avoiding the stalled approach")
         end
     end
@@ -516,11 +611,11 @@ local function navigate(destination, zone, needed, uid)
         local side = Vector3.new(-axis.Z,0,axis.X)
         local sign = stalls%2==0 and 1 or -1
         local last = root.Position
-        local nextCheck = os.clock()+0.45
+        local nextCheck = activeTime()+0.45
         local nextScan = 0
         local job
         while stillCarrying() do
-            local position, now = root.Position, os.clock()
+            local position, now = root.Position, activeTime()
             if player.GameplayPaused then
                 nextCheck = now+0.45
             elseif safeSide(position) and (depth==18 or horizontal(position,target)<=WAYPOINT_REACH) then
@@ -778,9 +873,11 @@ local function cycles()
     local collection = game:GetService("CollectionService")
     local chop = egg.Remotes.TreeChop
     local retries = setmetatable({}, {__mode="k"})
-    local count, started = 0, os.clock()
+    local count, started = 0, activeTime()
     local function phase(text)
-        print(string.format("[Cycle %d] [Phase: %s] %.1fs",count+1,text,os.clock()-started))
+        phaseName = text=="Returning to Safe Zone" and "Returning" or text
+        render()
+        print(string.format("[Cycle %d] [Phase: %s] %.1fs",count+1,text,activeTime()-started))
     end
     local function allowed(index)
         if not catalogue.Zones[index] or not table.find(settings.FruitZones,index) then return false end
@@ -798,7 +895,7 @@ local function cycles()
                 local trunk = tree:FindFirstChild("TrunkBase")
                 if not trunk or not trunk:IsA("BasePart") or not tree:IsA("Model") then continue end
                 if (tree:GetAttribute("Health") or 0)<=0 or not matches(tree,index) then continue end
-                if (retries[tree] or 0)>os.clock() then continue end
+                if (retries[tree] or 0)>activeTime() then continue end
                 local d = horizontal(root.Position,trunk.Position)
                 if not best or (options.furthest and d>distance) or (not options.furthest and d<distance) then
                     best = {tree=tree,index=index,trunk=trunk,id=tree:GetAttribute("TreeId"),folder=folder}
@@ -845,13 +942,13 @@ local function cycles()
         local folder = workspace:FindFirstChild("GroundFruits")
         for _, drop in ipairs(folder and folder:GetChildren() or {}) do before[drop]=drop:GetAttribute("FruitUid") or false end
         phase("Chopping")
-        local health, lastHit = tree:GetAttribute("Health"),os.clock()
+        local health, lastHit = tree:GetAttribute("Health"),activeTime()
         local swung = false
         while needed() do
             if (root.Position-origin).Magnitude>catalogue.Reach+3 then return nil,"Out of reach" end
             local now = tree:GetAttribute("Health")
-            if now<health then health,lastHit=now,os.clock() end
-            if os.clock()-lastHit>math.max(5,catalogue.HitCooldown*4) then return nil,"No damage" end
+            if now<health then health,lastHit=now,activeTime() end
+            if activeTime()-lastHit>math.max(5,catalogue.HitCooldown*4) then return nil,"No damage" end
             if axe.Parent~=character then human:EquipTool(axe) end
             if axe.Parent~=character then return nil,"Axe unavailable" end
             chop:FireServer(tree)
@@ -860,8 +957,8 @@ local function cycles()
         end
         if not swung or not active() then return nil,"Cut interrupted" end
         phase("Collecting Fruit")
-        local untilAt = os.clock()+8
-        while active() and os.clock()<untilAt do
+        local untilAt = activeTime()+8
+        while active() and activeTime()<untilAt do
             folder = workspace:FindFirstChild("GroundFruits")
             for _, drop in ipairs(folder and folder:GetChildren() or {}) do
                 local uid = drop:GetAttribute("FruitUid")
@@ -886,12 +983,16 @@ local function cycles()
                 if available() and (root.Position-point).Magnitude<=prompt.MaxActivationDistance then
                     if type(fireproximityprompt)=="function" then fireproximityprompt(prompt)
                     else
+                        heldPrompt = prompt
                         prompt:InputHoldBegin()
                         task.wait(prompt.HoldDuration+0.05)
-                        prompt:InputHoldEnd()
+                        if heldPrompt==prompt then
+                            heldPrompt=nil
+                            prompt:InputHoldEnd()
+                        end
                     end
-                    local limit=os.clock()+1.5
-                    while active() and os.clock()<limit do task.wait(0.05) end
+                    local limit=activeTime()+1.5
+                    while active() and activeTime()<limit do task.wait(0.05) end
                     if player:GetAttribute("CarriedFruit")==fruit then return uid end
                 end
             end
@@ -913,7 +1014,7 @@ local function cycles()
                 uid,reason=fetch(target,character,root,human)
                 if reason then
                     print("[Scan] "..reason)
-                    retries[target.tree]=os.clock()+5
+                    retries[target.tree]=activeTime()+5
                 end
             end
             if not player:GetAttribute("CarriedFruit") then task.wait(0.35) end
@@ -926,12 +1027,12 @@ local function cycles()
         local position = player.Character.HumanoidRootPart.Position
         local distance = math.min((position-(center-axis*18)).Magnitude,(position-(center-axis*34)).Magnitude)
         count+=1
-        print(string.format("[Arrived: Inside Safe Zone] Cycle %d | %.1fs | %.1f studs to nearest safe point",count,os.clock()-started,distance))
-        started=os.clock()
+        print(string.format("[Arrived: Inside Safe Zone] Cycle %d | %.1fs | %.1f studs to nearest safe point",count,activeTime()-started,distance))
+        started=activeTime()
         task.wait()
     end
 end
 
 local ok,reason=pcall(cycles)
-if environment.ZoneChopReturnRouteTest==run then environment.ZoneChopReturnRouteTest=nil end
+if environment.ZoneChopReturnRouteTest==run then run.closePanel() end
 if not ok then warn("[Full Loop] "..tostring(reason)) end
