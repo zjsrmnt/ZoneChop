@@ -26,6 +26,7 @@ local WIDE_AGENT = {AgentRadius=4, AgentHeight=5, AgentCanJump=true, WaypointSpa
 local WAYPOINT_REACH, PROGRESS, STALL_SECONDS, REPLAN_LIMIT = 2.2, 1, 2, 6
 -- The tree-only sweep adds padding to the standard agent radius.
 local TREE_CLEARANCE, AVOID_CLEARANCE, AVOID_SECONDS = 3, 4.5, 14
+local WIDE_RETRY_LIMIT = 2
 local ESCAPE_SECONDS = 1.1
 local WAIT_FOR_FRUIT, RETURN_LIMIT = 90, 180
 -- Keep distant requests short enough for client streaming, with room for retries.
@@ -93,7 +94,8 @@ local function treeHit(params, from, to, radius)
 end
 
 local function routeBlock(origin, steps, clearance)
-    if not clearance.trees and not clearance.avoid and #clearance.spots==0 then return nil end
+    if not clearance.trees and not clearance.avoid and #clearance.spots==0 then return nil,false end
+    local tight = false
     local from = origin
     for _, step in ipairs(steps) do
         local to = step.Position
@@ -115,9 +117,13 @@ local function routeBlock(origin, steps, clearance)
                 if (offset+delta*fraction).Magnitude<3 then return "recently stalled approach" end
             end
         end
-        if treeHit(clearance.trees,from,to,TREE_CLEARANCE) then return "tree/trunk clearance" end
+        if not tight and treeHit(clearance.trees,from,to,TREE_CLEARANCE) then
+            tight = true
+            if not clearance.avoid and #clearance.spots==0 then return nil,true end
+        end
         from = to
     end
+    return nil,tight
 end
 
 local function secured(fruit, uid)
@@ -152,19 +158,26 @@ end
 
 local function candidate(name, origin, destinations, active, clearance)
     local distance, previous, waypoints = 0,origin,{}
+    local tightRoute = false
     for _, goal in ipairs(destinations) do
         if not active() then return nil,"planning stopped" end
         local steps, reason = pathTo(previous,goal,AGENT)
         if not active() then return nil,"planning stopped" end
         if not steps then return nil,reason end
-        local blocked = routeBlock(previous,steps,clearance)
-        if blocked then
-            steps = pathTo(previous,goal,WIDE_AGENT)
+        local blocked, tight = routeBlock(previous,steps,clearance)
+        if blocked or (tight and clearance.wideRetries<WIDE_RETRY_LIMIT) then
+            clearance.wideRetries += 1
+            local wide = pathTo(previous,goal,WIDE_AGENT)
             if not active() then return nil,"planning stopped" end
-            if not steps then return nil,blocked end
-            blocked = routeBlock(previous,steps,clearance)
-            if blocked then return nil,blocked end
+            if wide then
+                local wideBlocked, wideTight = routeBlock(previous,wide,clearance)
+                if not wideBlocked and (blocked or not wideTight) then
+                    steps, blocked, tight = wide, nil, wideTight
+                end
+            end
         end
+        if blocked then return nil,blocked end
+        tightRoute = tightRoute or tight
         for _, step in ipairs(steps) do
             local position = step.Position
             if (position-previous).Magnitude > 0.05 then
@@ -174,7 +187,7 @@ local function candidate(name, origin, destinations, active, clearance)
             previous=position
         end
     end
-    return {name=name,distance=distance,waypoints=waypoints}
+    return {name=name,distance=distance,waypoints=waypoints,tight=tightRoute}
 end
 
 local function plan(origin, center, axis, depth, speed, preferEntrance, active, clearance)
@@ -190,8 +203,9 @@ local function plan(origin, center, axis, depth, speed, preferEntrance, active, 
         if not active() then return nil end
         if route then
             print(string.format("[Return Test] %s | %.1f studs | ~%.1fs at current WalkSpeed",route.name,route.distance,route.distance/speed))
-            if not best or (not preferEntrance and route.distance < best.distance) then best=route end
-            if preferEntrance then break end
+            if not best or (best.tight and not route.tight)
+                or (best.tight==route.tight and not preferEntrance and route.distance<best.distance) then best=route end
+            if preferEntrance and not route.tight then break end
         else
             print("[Return Test] " .. spec.name .. " unavailable | " .. reason)
         end
@@ -202,6 +216,7 @@ end
 
 local function planLookahead(origin, loadedZones, currentZone, maxSpan, active, clearance)
     local skipped = {}
+    local chosen, goal, chosenSpan
     for _, span in ipairs(LOOKAHEAD_SPANS) do
         if span>maxSpan or span>=currentZone then continue end
         if not active() then return nil end
@@ -227,16 +242,24 @@ local function planLookahead(origin, loadedZones, currentZone, maxSpan, active, 
                     end
                 end
                 if not reason then
-                    local tier = span>=5 and "5-10" or span>=2 and "2-3" or "1"
-                    local reduced = (maxSpan>=5 and span<5) or (maxSpan>=2 and span==1)
-                    print(string.format("[Return Test] LOOKAHEAD | tier %s | %d zone(s) | Zone%d to Zone%d%s",tier,span,currentZone,index,
-                        #skipped>0 and ((reduced and " | fallback; skipped " or " | skipped ")..table.concat(skipped,", ")) or ""))
-                    route.lookaheadSpan, route.lookaheadTier = span, tier
-                    return route,target.point
+                    if not chosen or not route.tight or span>=2 then
+                        chosen, goal, chosenSpan = route, target.point, span
+                    end
+                    if not route.tight then break end
+                    continue
                 end
             end
         end
         table.insert(skipped,string.format("Zone%d (%s)",index,reason))
+    end
+    if chosen then
+        local span = chosenSpan
+        local tier = span>=5 and "5-10" or span>=2 and "2-3" or "1"
+        local reduced = (maxSpan>=5 and span<5) or (maxSpan>=2 and span==1)
+        print(string.format("[Return Test] LOOKAHEAD | tier %s | %d zone(s) | Zone%d to Zone%d%s",tier,span,currentZone,currentZone-span,
+            #skipped>0 and ((reduced and " | fallback; skipped " or " | skipped ")..table.concat(skipped,", ")) or ""))
+        chosen.lookaheadSpan, chosen.lookaheadTier = span, tier
+        return chosen,goal
     end
     if #skipped>0 then
         print("[Return Test] LOOKAHEAD | original checkpoints | skipped "..table.concat(skipped,", "))
@@ -302,8 +325,10 @@ local function planCheckpoint(origin, center, axis, rotate, maxSpan, active, cle
         if not active() then return nil end
         if route and route.distance<=CHECKPOINT_MAX*1.6 then
             local score = route.distance + horizontal(nextStop.point,center)
-            if not bestScore or score<bestScore then best,goal,bestScore=route,nextStop.point,score end
-            if rotate then break end
+            if not best or (best.tight and not route.tight) or (best.tight==route.tight and not rotate and score<bestScore) then
+                best,goal,bestScore=route,nextStop.point,score
+            end
+            if rotate and not route.tight then break end
         end
     end
     return best,goal
@@ -352,6 +377,7 @@ local function runTest()
             trees=#folders>0 and queryFilter(RaycastParams.new(),folders,group) or nil,
             avoid=#parts>0 and queryFilter(RaycastParams.new(),parts,group) or nil,
             spots=spots,
+            wideRetries=0,
         }
     end
     local function safeSide(position)
@@ -514,8 +540,10 @@ local function runTest()
             if job.route then
                 reason = "position changed"
                 if horizontal(origin,job.origin)<=HANDOFF_RADIUS and math.abs(origin.Y-job.origin.Y)<=HANDOFF_HEIGHT then
-                    reason = routeBlock(origin,job.route.waypoints,routeClearance())
+                    local tight
+                    reason, tight = routeBlock(origin,job.route.waypoints,routeClearance())
                     if not reason then
+                        job.route.tight = job.route.tight or tight
                         route, goal, checkpoint = job.route, job.goal, job.checkpoint
                         print("[Return Test] PREFETCH | Handoff: "..route.name)
                     end
@@ -534,7 +562,7 @@ local function runTest()
             if player.GameplayPaused then continue end
             stalls += 1
             maxSpan = maxSpan>3 and 3 or 1
-            lastFailure = "no walkable route with obstacle clearance"
+            lastFailure = "no walkable route or the approach is temporarily excluded"
             if stalls<=REPLAN_LIMIT then
                 print(string.format("[Return Test] No route on leg %d | retry %d/%d | fallback to tier %s",leg,stalls,REPLAN_LIMIT,maxSpan==3 and "2-3" or "1"))
                 local retryAt = os.clock()+1
@@ -560,6 +588,9 @@ local function runTest()
             return table.concat(lines,"\n")
         else
             local activeTier = route.lookaheadTier and (" | active tier "..route.lookaheadTier) or ""
+            if route.tight then
+                print("[Return Test] CLEARANCE | tight passage; using a standard walkable route")
+            end
             print(string.format("[Return Test] %s %d | %s | %.1f studs%s",checkpoint and "Checkpoint leg" or "Safe-zone leg",leg,route.name,route.distance,activeTier))
             local onStart
             if checkpoint and leg<MAX_LEGS then
